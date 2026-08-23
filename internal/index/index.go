@@ -25,6 +25,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"afterglow/internal/crushdb"
@@ -150,15 +151,14 @@ func (i *Index) LastIndexedAt() (int64, error) {
 }
 
 // Stats reports how many sessions are indexed.
-func (i *Index) Stats() (indexed, total int64, err error) {
-	err = i.conn.QueryRow(`SELECT count(*) FROM indexed_at`).Scan(&indexed)
-	return
+func (i *Index) Stats() (int64, error) {
+	var n int64
+	err := i.conn.QueryRow(`SELECT count(*) FROM indexed_at`).Scan(&n)
+	return n, err
 }
 
 // Build incrementally indexes sessions from src that changed since the last run.
-// progress is called (possibly from a goroutine) as each session is indexed;
-// it receives the running count and the session title. It may be nil.
-func (i *Index) Build(src *crushdb.DB, progress func(done int, total int, title string)) (int, error) {
+func (i *Index) Build(src *crushdb.DB) (int, error) {
 	since, err := i.LastIndexedAt()
 	if err != nil {
 		return 0, err
@@ -233,9 +233,6 @@ func (i *Index) Build(src *crushdb.DB, progress func(done int, total int, title 
 		}
 		if _, err := updIndexedAt.Exec(s.ID, s.UpdatedAt); err != nil {
 			return n, fmt.Errorf("update indexed_at %s: %w", s.ID, err)
-		}
-		if progress != nil {
-			progress(n+1, len(sessions), s.Title)
 		}
 	}
 
@@ -333,16 +330,7 @@ func joinSorted(set map[string]struct{}) string {
 	}
 	// Stable, deterministic ordering (not strictly needed for FTS but helps
 	// debugging and makes snapshots reproducible).
-	sortStrings(paths)
+	sort.Strings(paths)
 	return strings.Join(paths, "\n")
 }
 
-func sortStrings(s []string) {
-	// Insertion sort: the slice is small (a session touches few distinct files)
-	// and avoiding the sort package import keeps the dependency surface tiny.
-	for i := 1; i < len(s); i++ {
-		for j := i; j > 0 && s[j] < s[j-1]; j-- {
-			s[j], s[j-1] = s[j-1], s[j]
-		}
-	}
-}

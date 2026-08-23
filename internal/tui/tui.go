@@ -123,12 +123,12 @@ type Model struct {
 	// renders into a bubbleScreen; we feed it key/mouse events from
 	// bubbletea's Update and read the rendered string in View.
 	detailScreen   *bubbleScreen
-	detailMoorDone chan struct{} // closed when the moor goroutine exits
 	detailID       string        // session UUID (the index key, also accepted by crush)
 	detailCrushID  string        // short crush hash id for display, from crush session show
 	detailTitle    string
 	detailMeta     string // "#N" — shown before the title
 	detailMeta2    string // "date  ·  messages  ·  id" — shown after the title
+	detailMetaRow  index.SessionMeta // cached from openDetail; reused when the crush id arrives
 	detailOpen     bool
 	focus          focus
 
@@ -140,8 +140,15 @@ type Model struct {
 
 	// sessionIndex maps session_id → stable 1-based position in the full
 	// (unfiltered) conversation list, so search results can display their
-	// original index rather than a filtered 1,2,3,4.
-	sessionIndex map[string]int
+	// original index rather than a filtered 1,2,3,4. sessionIndexValid is
+	// false when the map needs rebuilding (after Build adds sessions).
+	sessionIndex      map[string]int
+	sessionIndexValid bool
+	// sessionCountVal caches the indexed-session count shown in the header.
+	// Invalidated after Build; headerView is called twice per frame so caching
+	// avoids ~120 count queries/second.
+	sessionCountVal    int64
+	sessionCountValid  bool
 	// maxScore is the highest retrieval score in the current results, used for
 	// the red→green score colormap.
 	maxScore float64
@@ -208,11 +215,16 @@ type moorContentMsg struct {
 }
 
 // moorDoneMsg is delivered when the embedded moor pager exits (user pressed q).
-type moorDoneMsg struct{ err error }
+// id identifies the session whose moor exited, so a stale done message from a
+// previously-closed session is ignored (tearing it down would clobber the new one).
+type moorDoneMsg struct {
+	id  string
+	err error
+}
 
 func startIndexBuild(m Model) tea.Cmd {
 	return func() tea.Msg {
-		built, err := m.idx.Build(m.src, nil)
+		built, err := m.idx.Build(m.src)
 		return indexBuildMsg{built: built, err: err}
 	}
 }
@@ -250,6 +262,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = msg.err
 		}
 		m.phase = phaseBrowse
+		// Build may have added sessions: invalidate caches so they repopulate.
+		m.sessionIndexValid = false
+		m.sessionCountValid = false
 		m.runSearch() // initial browse list (empty query → recent)
 		m.rebuildResultsView()
 		return m, nil
@@ -277,32 +292,39 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if id := parseCrushID(msg.content); id != "" {
 			m.detailCrushID = id
 		}
-		m.rebuildDetailMeta2()
+		// Reuse the meta cached in openDetail; only the crush id changed, so no
+		// need to re-query SessionHeader.
+		m.rebuildDetailMeta2With(m.detailMetaRow)
 		// Start the embedded moor pager in a goroutine.
-		w := maxInt(10, m.rightW-2)
-		h := maxInt(1, m.height-1-1-2)
-		m.detailScreen = newBubbleScreen(w, h)
-		m.detailMoorDone = make(chan struct{})
-		screen := m.detailScreen
+		w := max(10, m.rightW-2)
+		h := max(1, m.height-1-1-2)
+		screen := newBubbleScreen(w, h)
+		screen.moorDone = make(chan struct{})
+		m.detailScreen = screen
 		content := msg.content
-		done := m.detailMoorDone
 		startMoor := func() tea.Msg {
 			err := moor.PageFromStreamWithScreen(
 				strings.NewReader(content),
 				screen,
 				moor.Options{NoLineNumbers: true, WrapLongLines: true},
 			)
-			close(done)
-			return moorDoneMsg{err: err}
+			// Signal moor's exit to screen.Close(): once closed, Close drops
+			// EventExit instead of spawning a blocking-sender goroutine that
+			// would leak (nobody drains events after moor returns).
+			close(screen.moorDone)
+			return moorDoneMsg{id: msg.id, err: err}
 		}
 		// Start moor in a goroutine and a render tick so bubbletea picks up
 		// moor's Show() calls.
 		return m, tea.Batch(startMoor, moorTick())
 
 	case moorDoneMsg:
-		// moor exited (user pressed q). closeDetail owns the screen
-		// lifecycle now that the caller-supplies-the-screen contract puts
-		// close on us, not on moor.
+		// Ignore stale done messages from a previously-closed session —
+		// its goroutine exits when openDetail tears down the old screen,
+		// and that done message must not close the newly-opened one.
+		if msg.id != m.detailID {
+			return m, nil
+		}
 		if msg.err != nil {
 			m.status = "moor error: " + msg.err.Error()
 		} else {
@@ -454,7 +476,6 @@ func (m Model) closeDetail() Model {
 		m.detailScreen.Close()
 		m.detailScreen = nil
 	}
-	m.detailMoorDone = nil
 	m.detailOpen = false
 	m.focus = focusSearch
 	m.input.Focus()
@@ -604,16 +625,16 @@ func (m Model) copySessionID() (tea.Model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
-	copy := id
+	copyID := id
 	if m.detailOpen && m.detailCrushID != "" {
-		copy = m.detailCrushID
+		copyID = m.detailCrushID
 	} else if h := crushdb.HashID(id); h != "" {
-		copy = h
+		copyID = h
 	}
-	if err := clipboard.WriteAll(copy); err != nil {
+	if err := clipboard.WriteAll(copyID); err != nil {
 		m.status = "copy failed: " + err.Error()
 	} else {
-		m.status = "copied session id: " + copy
+		m.status = "copied session id: " + copyID
 	}
 	return m, nil
 }
@@ -647,6 +668,12 @@ func (m Model) handleDetailKeys(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 // openDetail loads the conversation into the right pane by fetching
 // `crush session show` output and piping it into an embedded moor pager.
 func (m Model) openDetail(sessionID string) (tea.Model, tea.Cmd) {
+	// Tear down any previously-open detail so the pane shows the loading
+	// text instead of stale content while the new session fetches.
+	if m.detailScreen != nil {
+		m.detailScreen.Close()
+		m.detailScreen = nil
+	}
 	meta, err := m.idx.SessionHeader(sessionID)
 	if err != nil {
 		m.err = err
@@ -661,7 +688,8 @@ func (m Model) openDetail(sessionID string) (tea.Model, tea.Cmd) {
 	}
 	m.detailTitle = meta.Title
 	m.detailMeta = idxStr
-	m.rebuildDetailMeta2()
+	m.detailMetaRow = meta
+	m.rebuildDetailMeta2With(meta)
 	m.detailOpen = true
 	m.focus = focusDetail
 	m.input.Blur()
@@ -669,26 +697,24 @@ func (m Model) openDetail(sessionID string) (tea.Model, tea.Cmd) {
 	// Fetch crush session show output via PTY. Size the PTY to the detail
 	// pane width (capped at 120) so crush wraps to what will actually be
 	// displayed — moor's WrapLongLines handles re-wrapping on resize.
-	cols := maxInt(10, m.rightW-2)
+	cols := max(10, m.rightW-2)
 	if cols > 120 {
 		cols = 120
 	}
 	return m, m.fetchSessionShow(sessionID, cols)
 }
 
-// rebuildDetailMeta2 recomputes the "date · messages · id" suffix of the detail
-// header, using the crush short hash id once known.
-func (m *Model) rebuildDetailMeta2() {
-	if m.detailID == "" {
-		return
-	}
-	meta, err := m.idx.SessionHeader(m.detailID)
-	if err != nil {
-		return
-	}
+// rebuildDetailMeta2With recomputes the "date · messages · id" suffix of the
+// detail header from an already-fetched SessionMeta, using the crush short hash
+// id once known.
+func (m *Model) rebuildDetailMeta2With(meta index.SessionMeta) {
 	id := m.detailCrushID
 	if id == "" {
 		id = crushdb.ShortID(m.detailID)
+	}
+	// Match the id length crush prints in its `session show` ID: heading (12 hex chars).
+	if len(id) > 12 {
+		id = id[:12]
 	}
 	m.detailMeta2 = fmt.Sprintf("%s  ·  %d messages  ·  %s",
 		index.FormatTime(meta.CreatedAt), meta.MessageCount, id)
@@ -704,7 +730,7 @@ func (m Model) fetchSessionShow(sessionID string, cols int) tea.Cmd {
 			return moorContentMsg{id: sessionID, err: fmt.Errorf("crush not found on PATH: %w", err)}
 		}
 		cmd := exec.Command(path, "session", "show", sessionID, "--data-dir", m.dataDir)
-		out, err := runOnPty(cmd, cols, 10000)
+		out, err := runOnPty(cmd, cols)
 		if err != nil {
 			return moorContentMsg{id: sessionID, err: err}
 		}
@@ -713,20 +739,18 @@ func (m Model) fetchSessionShow(sessionID string, cols int) tea.Cmd {
 }
 
 // runOnPty runs cmd on a pseudo-terminal sized cols×rows and returns everything
-// the child writes. rows is set very large so crush never spawns its own pager.
+// the child writes. Rows are set very large so crush never spawns its own pager.
 // See AGENTS.md for the full rationale.
-func runOnPty(cmd *exec.Cmd, cols, rows int) ([]byte, error) {
+func runOnPty(cmd *exec.Cmd, cols int) ([]byte, error) {
 	if cols < 40 {
 		cols = 40
 	}
-	if rows < 8 {
-		rows = 8
-	}
-	ptyRows := 10000
+	const ptyRows = 10000
 	ptyFile, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(cols), Rows: uint16(ptyRows)})
 	if err != nil {
 		return nil, fmt.Errorf("start crush on pty: %w", err)
 	}
+	defer ptyFile.Close() // guard against fd leaks on panic between branches
 
 	type readResult struct {
 		out []byte
@@ -799,25 +823,25 @@ func (m *Model) layout() {
 	if m.detailOpen {
 		// Header moves into the LEFT pane only, so the right (conversation)
 		// pane gets the full terminal height.
-		m.rightW = maxInt(20, int(float64(m.width)*detailProportion))
+		m.rightW = max(20, int(float64(m.width)*detailProportion))
 		m.leftW = m.width - m.rightW
 		if m.leftW < 16 {
 			m.leftW = 16
 			m.rightW = m.width - m.leftW
 		}
-		// Now that leftW is set, headerHeight() can check the banner against
-		// the actual left pane width.
+		// Now that leftW is set, the header height check uses the actual
+		// left pane width.
 		headerH := lipgloss.Height(m.headerView())
 		leftH := m.height - footerH
 		if leftH < 1 {
 			leftH = 1
 		}
-		resultsH := maxInt(1, leftH-headerH-searchH)
+		resultsH := max(1, leftH-headerH-searchH)
 		m.resultsVP.Width = m.leftW
 		m.resultsVP.Height = resultsH
 		// Right pane: full height minus footer, title line, and 2 border rows.
-		detailW := maxInt(10, m.rightW-2)
-		detailH := maxInt(1, m.height-footerH-1-2)
+		detailW := max(10, m.rightW-2)
+		detailH := max(1, m.height-footerH-1-2)
 		if m.detailScreen != nil {
 			m.detailScreen.resize(detailW, detailH)
 		}
@@ -830,17 +854,16 @@ func (m *Model) layout() {
 		if paneH < 1 {
 			paneH = 1
 		}
-		resultsH := maxInt(1, paneH-searchH)
+		resultsH := max(1, paneH-searchH)
 		m.resultsVP.Width = m.leftW
 		m.resultsVP.Height = resultsH
 	}
 
-	m.input.Width = maxInt(8, m.leftW-6)
+	m.input.Width = max(8, m.leftW-6)
 	m.rebuildResultsView()
 }
 
-// headerHeight is the number of rows the top header occupies: the ASCII banner
-// plus one info line, or a single compact line on small terminals.
+// rebuildResultsView re-renders the result list into the results viewport.
 func (m *Model) rebuildResultsView() {
 	if len(m.results) == 0 {
 		var msg string
@@ -941,12 +964,18 @@ func (m *Model) runSearch() {
 	m.results = res
 
 	// Build (or rebuild) the stable session index from the oldest-first list
-	// so new conversations get appended at the end without renumbering.
-	if m.sessionIndex == nil || q == "" {
-		all, _ := m.idx.ListOldest(100000)
-		m.sessionIndex = make(map[string]int, len(all))
-		for i, r := range all {
-			m.sessionIndex[r.SessionID] = i + 1
+	// so new conversations get appended at the end without renumbering. The
+	// map is cached across searches and only rebuilt when Build adds sessions.
+	if !m.sessionIndexValid {
+		all, err := m.idx.ListOldest(100000)
+		if err != nil {
+			m.err = err
+		} else {
+			m.sessionIndex = make(map[string]int, len(all))
+			for i, r := range all {
+				m.sessionIndex[r.SessionID] = i + 1
+			}
+			m.sessionIndexValid = true
 		}
 	}
 
@@ -969,6 +998,27 @@ func (m *Model) runSearch() {
 
 // --- result rendering -----------------------------------------------------
 
+// scoreColors is a precomputed 256-entry red→green gradient so scoreColor
+// avoids fmt.Sprintf + lipgloss.Color (which re-parses the hex string) on every
+// call. scoreColor is invoked once per result per rebuildResultsView, which runs
+// on every selection move / search / resize.
+var scoreColors [256]lipgloss.Color
+
+func init() {
+	const (
+		rStart, rEnd = 255, 100
+		gStart, gEnd = 60, 220
+		bStart, bEnd = 60, 80
+	)
+	for i := 0; i < 256; i++ {
+		t := float64(i) / 255.0
+		r := int(float64(rStart) + t*float64(rEnd-rStart))
+		g := int(float64(gStart) + t*float64(gEnd-gStart))
+		b := int(float64(bStart) + t*float64(bEnd-bStart))
+		scoreColors[i] = lipgloss.Color(fmt.Sprintf("#%02x%02x%02x", r, g, b))
+	}
+}
+
 // scoreColor maps a retrieval score to a color interpolated from red (0) to
 // green (max). When max is 0 (no scores / browse mode), returns dim orange.
 func scoreColor(score, max float64) lipgloss.Color {
@@ -982,11 +1032,7 @@ func scoreColor(score, max float64) lipgloss.Color {
 	if t > 1 {
 		t = 1
 	}
-	// Red (255,60,60) → Green (100,220,80)
-	r := int(255 + t*(100-255))
-	g := int(60 + t*(220-60))
-	b := int(60 + t*(80-60))
-	return lipgloss.Color(fmt.Sprintf("#%02x%02x%02x", r, g, b))
+	return scoreColors[int(t*255)]
 }
 
 func renderResult(i int, r index.Result, selected bool, width int, sessionIdx map[string]int, maxScore float64, truncate bool) []string {
@@ -1021,19 +1067,25 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 	if truncate {
 		titleTrunc = truncateText(title, width-len(rank)-len(scoreStr)-6)
 	}
-	fileSnip := ""
+	// Compute the file-snippet path once; the plain (selected) and styled
+	// (non-selected) branches only differ in truncation width, so we reuse
+	// the same cleaned+relativized string instead of recomputing it.
+	fileSnipPath := ""
+	fileSnipIcon := ""
 	if r.WrittenFilesSnippet != "" {
-		fs := relativePaths(cleanSnippet(r.WrittenFilesSnippet))
-		if truncate {
-			fs = truncateText(fs, width-22)
-		}
-		fileSnip = "  ·  ✎ " + fs
+		fileSnipPath = relativePaths(cleanSnippet(r.WrittenFilesSnippet))
+		fileSnipIcon = "✎ "
 	} else if r.ReadFilesSnippet != "" {
-		fs := relativePaths(cleanSnippet(r.ReadFilesSnippet))
+		fileSnipPath = relativePaths(cleanSnippet(r.ReadFilesSnippet))
+		fileSnipIcon = "□ "
+	}
+	fileSnip := ""
+	if fileSnipPath != "" {
+		fs := fileSnipPath
 		if truncate {
 			fs = truncateText(fs, width-22)
 		}
-		fileSnip = "  ·  □ " + fs
+		fileSnip = "  ·  " + fileSnipIcon + fs
 	}
 	metaPlain := index.FormatTime(r.UpdatedAt) + "  ·  " + fmt.Sprintf("%d msgs", r.MessageCount) + fileSnip
 	bodyPlain := cleanSnippet(r.BodySnippet)
@@ -1059,18 +1111,10 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 	metaB.WriteString(styleMeta.Render(index.FormatTime(r.UpdatedAt)))
 	metaB.WriteString(styleDim.Render("  · "))
 	metaB.WriteString(styleMeta.Render(fmt.Sprintf("%d msgs", r.MessageCount)))
-	if r.WrittenFilesSnippet != "" {
+	if fileSnipPath != "" {
 		metaB.WriteString(styleDim.Render("  · "))
-		metaB.WriteString(styleMeta.Render("✎ "))
-		fs := relativePaths(cleanSnippet(r.WrittenFilesSnippet))
-		if truncate {
-			fs = truncateText(fs, width-18)
-		}
-		metaB.WriteString(styleTreePath.Render(fs))
-	} else if r.ReadFilesSnippet != "" {
-		metaB.WriteString(styleDim.Render("  · "))
-		metaB.WriteString(styleMeta.Render("□ "))
-		fs := relativePaths(cleanSnippet(r.ReadFilesSnippet))
+		metaB.WriteString(styleMeta.Render(fileSnipIcon))
+		fs := fileSnipPath
 		if truncate {
 			fs = truncateText(fs, width-18)
 		}
@@ -1114,7 +1158,9 @@ func padScore(scoreStr string) string {
 }
 
 // cleanSnippet replaces the «» snippet markers with styled highlight spans and
-// collapses newlines to spaces.
+// collapses newlines to spaces. Contiguous highlighted runs are rendered in a
+// single styleMatch.Render call instead of one per rune, so a snippet with many
+// matches emits one escape sequence per run rather than per rune.
 func cleanSnippet(s string) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.TrimSpace(s)
@@ -1122,20 +1168,30 @@ func cleanSnippet(s string) string {
 		return s
 	}
 	var b strings.Builder
+	var hi strings.Builder
 	in := false
 	for _, r := range s {
 		switch r {
 		case '«':
 			in = true
+			hi.Reset()
 		case '»':
+			if in && hi.Len() > 0 {
+				b.WriteString(styleMatch.Render(hi.String()))
+			}
 			in = false
+			hi.Reset()
 		default:
 			if in {
-				b.WriteString(styleMatch.Render(string(r)))
+				hi.WriteRune(r)
 			} else {
 				b.WriteRune(r)
 			}
 		}
+	}
+	// Unterminated highlight run: flush what accumulated.
+	if hi.Len() > 0 {
+		b.WriteString(styleMatch.Render(hi.String()))
 	}
 	return b.String()
 }
@@ -1190,13 +1246,6 @@ func relativePaths(s string) string {
 // hand-rolled — by design, so the view stays in sync with crush's own
 // formatting and we don't reimplement rendering.
 
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 // teaKeyToTwinEvent translates a bubbletea KeyMsg into a twin.Event for the
 // embedded moor pager. Returns nil for keys we don't know how to translate
 // (moor will never see them).
@@ -1227,8 +1276,6 @@ func teaKeyToTwinEvent(k tea.KeyMsg) twin.Event {
 		return twin.NewEventKeyCode(twin.KeyBackspace)
 	case "delete":
 		return twin.NewEventKeyCode(twin.KeyDelete)
-	case "tab":
-		return twin.NewEventKeyCode(twin.KeyEnter)
 	}
 	// Runes: send the first rune as an EventRune. If bubbletea coalesced
 	// multiple runes (e.g. "jjj"), the caller (handleDetailKeys) sends each
@@ -1311,15 +1358,15 @@ func (m Model) browseView() string {
 	// its sub-components (banner, search box, viewport).
 	leftCol := left
 	if !searchFocused {
-		leftCol = dimText(leftCol, m.leftW, m.height-1)
+		leftCol = dimText(leftCol)
 	}
 
 	// Right pane: a single header line above a bordered area showing the
 	// embedded moor pager's rendered output.
 	titleText := fmt.Sprintf(" ❲ %s  %s  ·  %s ", m.detailMeta, m.detailTitle, m.detailMeta2)
-	titleLine := styleAppTitle.Render(truncateText(titleText, maxInt(4, m.rightW-2)))
+	titleLine := styleAppTitle.Render(truncateText(titleText, max(4, m.rightW-2)))
 	borderColor := colAccent
-	paneHeight := maxInt(1, m.height-1-1-2) // footer + title line + 2 border rows
+	paneHeight := max(1, m.height-1-1-2) // footer + title line + 2 border rows
 
 	var detailContent string
 	if m.detailScreen != nil {
@@ -1331,7 +1378,7 @@ func (m Model) browseView() string {
 		borderColor = paneBorder
 	}
 	bordered := lipgloss.NewStyle().
-		Width(maxInt(4, m.rightW-2)).
+		Width(max(4, m.rightW-2)).
 		Height(paneHeight).
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(borderColor).
@@ -1352,7 +1399,7 @@ func (m Model) browseView() string {
 // Faint style without Width/Height — re-processing content that already
 // contains ANSI codes (like the banner's gradient) through Width/Height
 // enforcement confuses lipgloss's line counting and produces extra lines.
-func dimText(s string, w, h int) string {
+func dimText(s string) string {
 	return lipgloss.NewStyle().Faint(true).Render(s)
 }
 
@@ -1411,6 +1458,13 @@ func keyHint(k, label string) string {
 }
 
 func (m Model) sessionCount() int64 {
-	n, _, _ := m.idx.Stats()
+	if m.sessionCountValid {
+		return m.sessionCountVal
+	}
+	n, err := m.idx.Stats()
+	if err == nil {
+		m.sessionCountVal = n
+		m.sessionCountValid = true
+	}
 	return n
 }

@@ -3,6 +3,7 @@ package tui
 import (
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/walles/moor/v2/twin"
@@ -33,6 +34,10 @@ type bubbleScreen struct {
 	events chan twin.Event
 
 	closed bool
+	// moorDone is closed by the host once the moor goroutine has exited on
+	// its own (user pressed q). Close() consults it to avoid spawning a
+	// blocking sender that would leak when nobody is draining events.
+	moorDone chan struct{}
 
 	// version is bumped on every Show(). Render() skips work if version
 	// hasn't changed since the last render.
@@ -51,7 +56,11 @@ func newBubbleScreen(width, height int) *bubbleScreen {
 	s := &bubbleScreen{
 		width:  width,
 		height: height,
-		events: make(chan twin.Event, 64),
+		// 160 matches moor's own UnixScreen buffer, which it comments as
+		// "too-small-at-40" but still uses. A larger buffer means the
+		// non-blocking sends in the event-forwarding path drop far less often
+		// when the user holds a key down.
+		events: make(chan twin.Event, 160),
 	}
 	grid := newCellGrid(width, height)
 	s.cells = grid
@@ -80,8 +89,14 @@ func copyCellGrid(src [][]twin.StyledRune) [][]twin.StyledRune {
 	return dst
 }
 
-// Close marks the screen as closed and sends EventExit so the moor goroutine
-// can exit. Safe to call multiple times.
+// Close marks the screen as closed and sends EventExit so a still-running
+// moor goroutine can exit. Safe to call multiple times.
+//
+// If moor already exited on its own (moorDone closed), there is no reader on
+// the events channel, so the exit event is dropped instead of spawning a
+// goroutine that would block forever — this fixes a per-open-then-q-close
+// goroutine leak. When moor is still alive, EventExit is sent with a short
+// timeout bound so a full channel can't wedge Close().
 func (s *bubbleScreen) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -89,18 +104,47 @@ func (s *bubbleScreen) Close() {
 		return
 	}
 	s.closed = true
+	done := s.moorDone
 	s.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+			// moor already exited; nobody drains events. Drop the exit
+			// event rather than leak a blocking-sender goroutine.
+			return
+		default:
+		}
+	}
 	select {
 	case s.events <- twin.EventExit{}:
-	default:
+	case <-time.After(50 * time.Millisecond):
+		// Channel full and moor not draining within 50ms; drop rather
+		// than block indefinitely. moor will still exit when it finishes
+		// its current work or when the host tears it down.
 	}
 }
 
-// Clear resets the back buffer to spaces.
+// Clear resets the back buffer to spaces. The grid is reused across frames
+// (moor calls Clear once per render cycle) and filled with a cached space
+// rune rather than reallocated, to avoid per-frame allocation churn.
 func (s *bubbleScreen) Clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.cells = newCellGrid(s.width, s.height)
+	space := twin.NewStyledRune(' ', twin.StyleDefault)
+	if len(s.cells) < s.height {
+		s.cells = make([][]twin.StyledRune, s.height)
+	}
+	s.cells = s.cells[:s.height]
+	for row := 0; row < s.height; row++ {
+		if cap(s.cells[row]) < s.width {
+			s.cells[row] = make([]twin.StyledRune, s.width)
+		} else {
+			s.cells[row] = s.cells[row][:s.width]
+		}
+		for col := range s.cells[row] {
+			s.cells[row][col] = space
+		}
+	}
 }
 
 // SetCell places a styled rune at (column, row) in the back buffer.
@@ -190,17 +234,12 @@ func (s *bubbleScreen) resize(width, height int) {
 	s.lastRenderedVersion = s.version + 1 // force re-render on next Render()
 	s.cachedRender = ""
 	s.mu.Unlock()
+	// Block briefly rather than drop silently: a dropped EventResize leaves
+	// moor rendering at stale dimensions until the next event unblocks it.
 	select {
 	case s.events <- twin.EventResize{}:
-	default:
+	case <-time.After(50 * time.Millisecond):
 	}
-}
-
-// hasNewRender returns true if Show() has been called since the last Render().
-func (s *bubbleScreen) hasNewRender() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.version != s.lastRenderedVersion
 }
 
 // Render converts the front buffer to an ANSI string for bubbletea's View.

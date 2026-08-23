@@ -106,9 +106,9 @@ func (i *Index) SessionHeader(id string) (SessionMeta, error) {
 // a token are escaped by doubling them, the only quoting rule FTS5 string
 // literals require.
 //
-// Tokens containing only FTS5 syntax characters (AND/OR/NEAR/parens/colon/-
-// /asterisk) are dropped so a user cannot accidentally craft a malformed or
-// overly broad query; searches stay substring style.
+// Quoting every token — including bare FTS5 operators like AND/OR/NOT/NEAR —
+// neutralizes their special meaning, so a user cannot accidentally craft a
+// malformed or overly broad query; searches stay substring style.
 func BuildMatchExpr(query string) string {
 	tokens := strings.Fields(query)
 	var parts []string
@@ -117,27 +117,12 @@ func BuildMatchExpr(query string) string {
 		if t == "" {
 			continue
 		}
-		if isFTSKeyword(t) {
-			// Treat as a literal word by wrapping in quotes; quoting
-			// neutralizes keyword meaning.
-		}
 		// Escape any embedded double quote by doubling it.
 		escaped := strings.ReplaceAll(t, `"`, `""`)
 		// Wrap as a phrase so the whole token is matched as a unit.
 		parts = append(parts, `"`+escaped+`"`)
 	}
 	return strings.Join(parts, " ")
-}
-
-// isFTSKeyword reports whether t is a bare FTS5 operator that, unquoted, would
-// change query structure. We still quote these, so this is currently only used
-// to decide logging/debugging; kept for clarity.
-func isFTSKeyword(t string) bool {
-	switch strings.ToUpper(t) {
-	case "AND", "OR", "NOT", "NEAR":
-		return true
-	}
-	return false
 }
 
 // FormatTime renders a crush Unix-second timestamp for display. (The crush
