@@ -7,6 +7,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -102,6 +103,10 @@ type Model struct {
 	// opens a crush.db that isn't crush's default ~/.crush).
 	dataDir string
 
+	// buildCancel cancels an in-flight index Build. Called on quit so the Build
+	// goroutine doesn't outlive the program.
+	buildCancel context.CancelFunc
+
 	// loading
 	spinner spinner
 
@@ -109,7 +114,7 @@ type Model struct {
 	input       textinput.Model
 	results     []index.Result
 	selected    int
-	itemHeights []int
+	itemStride  int // rows per result item (rendered lines + 1 separator)
 	resultsVP   viewport.Model
 	needScroll  bool
 
@@ -122,6 +127,10 @@ type Model struct {
 	// viewport. moor.PageFromStreamWithScreen runs in a goroutine and
 	// renders into a bubbleScreen; we feed it key/mouse events from
 	// bubbletea's Update and read the rendered string in View.
+	// detailCancel cancels an in-flight `crush session show` fetch. Called when
+	// the detail pane closes (esc/backspace/reopen) so the subprocess is killed
+	// instead of running to its 30s deadline.
+	detailCancel  context.CancelFunc
 	detailScreen   *bubbleScreen
 	detailID       string        // session UUID (the index key, also accepted by crush)
 	detailCrushID  string        // short crush hash id for display, from crush session show
@@ -196,8 +205,9 @@ func moorTick() tea.Cmd {
 // --- messages -------------------------------------------------------------
 
 type indexBuildMsg struct {
-	built int
-	err   error
+	built  int
+	num    int64 // total indexed sessions after this build
+	err    error
 }
 
 // searchTriggerMsg carries the debounce sequence number; Update only runs the
@@ -223,9 +233,15 @@ type moorDoneMsg struct {
 }
 
 func startIndexBuild(m Model) tea.Cmd {
+	ctx, cancel := context.WithCancel(context.Background())
+	m.buildCancel = cancel
 	return func() tea.Msg {
-		built, err := m.idx.Build(m.src)
-		return indexBuildMsg{built: built, err: err}
+		built, err := m.idx.Build(ctx, m.src)
+		if err != nil {
+			return indexBuildMsg{built: built, err: err}
+		}
+		num, _ := m.idx.Stats()
+		return indexBuildMsg{built: built, num: num}
 	}
 }
 
@@ -264,7 +280,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.phase = phaseBrowse
 		// Build may have added sessions: invalidate caches so they repopulate.
 		m.sessionIndexValid = false
-		m.sessionCountValid = false
+		// Pre-cache the session count from the build result so headerView doesn't
+		// hit the index on every frame.
+		if msg.err == nil {
+			m.sessionCountVal = msg.num
+			m.sessionCountValid = true
+		}
 		m.runSearch() // initial browse list (empty query → recent)
 		m.rebuildResultsView()
 		return m, nil
@@ -290,7 +311,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.closeDetail(), nil
 		}
 		if id := parseCrushID(msg.content); id != "" {
-			m.detailCrushID = id
+			m.detailCrushID = truncID(id)
 		}
 		// Reuse the meta cached in openDetail; only the crush id changed, so no
 		// need to re-query SessionHeader.
@@ -370,7 +391,7 @@ func (m Model) updateBrowse(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.focus == focusDetail && m.detailOpen {
 			switch s {
 			case "ctrl+c":
-				return m, tea.Quit
+				return m.quit()
 			case "ctrl+o":
 				if id, ok := m.currentSessionID(); ok {
 					return m.openInCrush(id)
@@ -389,7 +410,7 @@ func (m Model) updateBrowse(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Search pane / no detail open: standard afterglow key handling.
 		// q is "quit" only when not typing into the search box.
 		if s == "q" && !m.input.Focused() {
-			return m, tea.Quit
+			return m.quit()
 		}
 		// backspace closes the detail pane (if open) or focuses the input.
 		if s == "backspace" {
@@ -404,7 +425,7 @@ func (m Model) updateBrowse(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch s {
 		case "ctrl+c":
-			return m, tea.Quit
+			return m.quit()
 		case "tab":
 			if m.detailOpen {
 				m.focus = focusDetail
@@ -476,6 +497,10 @@ func (m Model) closeDetail() Model {
 		m.detailScreen.Close()
 		m.detailScreen = nil
 	}
+	if m.detailCancel != nil {
+		m.detailCancel()
+		m.detailCancel = nil
+	}
 	m.detailOpen = false
 	m.focus = focusSearch
 	m.input.Focus()
@@ -495,6 +520,16 @@ func (m Model) handleEsc() Model {
 		m.input.Focus()
 	}
 	return m
+}
+
+func (m Model) quit() (tea.Model, tea.Cmd) {
+	if m.buildCancel != nil {
+		m.buildCancel()
+	}
+	if m.detailCancel != nil {
+		m.detailCancel()
+	}
+	return m, tea.Quit
 }
 
 // --- mouse ----------------------------------------------------------------
@@ -574,18 +609,15 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 // resultIndexAt maps a viewport-relative row in the results list to a result
 // index, or -1 if it lands on empty space.
 func (m Model) resultIndexAt(row int) int {
-	if row < 0 || len(m.itemHeights) == 0 {
+	if row < 0 || m.itemStride == 0 || len(m.results) == 0 {
 		return -1
 	}
 	line := row + m.resultsVP.YOffset
-	acc := 0
-	for i, h := range m.itemHeights {
-		if line < acc+h {
-			return i
-		}
-		acc += h
+	idx := line / m.itemStride
+	if idx < 0 || idx >= len(m.results) {
+		return -1
 	}
-	return -1
+	return idx
 }
 
 // currentSessionID returns the session currently being viewed (if the detail
@@ -629,7 +661,7 @@ func (m Model) copySessionID() (tea.Model, tea.Cmd) {
 	if m.detailOpen && m.detailCrushID != "" {
 		copyID = m.detailCrushID
 	} else if h := crushdb.HashID(id); h != "" {
-		copyID = h
+		copyID = truncID(h)
 	}
 	if err := clipboard.WriteAll(copyID); err != nil {
 		m.status = "copy failed: " + err.Error()
@@ -680,7 +712,7 @@ func (m Model) openDetail(sessionID string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.detailID = sessionID
-	m.detailCrushID = crushdb.HashID(sessionID)
+	m.detailCrushID = truncID(crushdb.HashID(sessionID))
 	// Build header components: index goes before the title, the rest after.
 	idxStr := ""
 	if n, ok := m.sessionIndex[sessionID]; ok {
@@ -701,7 +733,9 @@ func (m Model) openDetail(sessionID string) (tea.Model, tea.Cmd) {
 	if cols > 120 {
 		cols = 120
 	}
-	return m, m.fetchSessionShow(sessionID, cols)
+	ctx, cancel := context.WithCancel(context.Background())
+	m.detailCancel = cancel
+	return m, m.fetchSessionShow(ctx, sessionID, cols)
 }
 
 // rebuildDetailMeta2With recomputes the "date · messages · id" suffix of the
@@ -710,11 +744,7 @@ func (m Model) openDetail(sessionID string) (tea.Model, tea.Cmd) {
 func (m *Model) rebuildDetailMeta2With(meta index.SessionMeta) {
 	id := m.detailCrushID
 	if id == "" {
-		id = crushdb.ShortID(m.detailID)
-	}
-	// Match the id length crush prints in its `session show` ID: heading (12 hex chars).
-	if len(id) > 12 {
-		id = id[:12]
+		id = truncID(crushdb.HashID(m.detailID))
 	}
 	m.detailMeta2 = fmt.Sprintf("%s  ·  %d messages  ·  %s",
 		index.FormatTime(meta.CreatedAt), meta.MessageCount, id)
@@ -723,14 +753,21 @@ func (m *Model) rebuildDetailMeta2With(meta index.SessionMeta) {
 // fetchSessionShow runs `crush session show <id> --data-dir <dir>` on a PTY
 // sized to the detail pane so crush wraps to min(paneWidth, 120) and emits ANSI
 // colors natively. The output is piped into moor via PageFromStreamWithScreen.
-func (m Model) fetchSessionShow(sessionID string, cols int) tea.Cmd {
+// ctx cancels the fetch (killing the crush subprocess) when the detail pane
+// closes before the fetch completes.
+func (m Model) fetchSessionShow(ctx context.Context, sessionID string, cols int) tea.Cmd {
 	return func() tea.Msg {
+		select {
+		case <-ctx.Done():
+			return moorContentMsg{id: sessionID, err: ctx.Err()}
+		default:
+		}
 		path, err := exec.LookPath("crush")
 		if err != nil {
 			return moorContentMsg{id: sessionID, err: fmt.Errorf("crush not found on PATH: %w", err)}
 		}
-		cmd := exec.Command(path, "session", "show", sessionID, "--data-dir", m.dataDir)
-		out, err := runOnPty(cmd, cols)
+		cmd := exec.CommandContext(ctx, path, "session", "show", sessionID, "--data-dir", m.dataDir)
+		out, err := runOnPty(ctx, cmd, cols)
 		if err != nil {
 			return moorContentMsg{id: sessionID, err: err}
 		}
@@ -740,8 +777,9 @@ func (m Model) fetchSessionShow(sessionID string, cols int) tea.Cmd {
 
 // runOnPty runs cmd on a pseudo-terminal sized cols×rows and returns everything
 // the child writes. Rows are set very large so crush never spawns its own pager.
-// See AGENTS.md for the full rationale.
-func runOnPty(cmd *exec.Cmd, cols int) ([]byte, error) {
+// See AGENTS.md for the full rationale. ctx cancels the child process and
+// unblocks the read loop.
+func runOnPty(ctx context.Context, cmd *exec.Cmd, cols int) ([]byte, error) {
 	if cols < 40 {
 		cols = 40
 	}
@@ -776,6 +814,8 @@ func runOnPty(cmd *exec.Cmd, cols int) ([]byte, error) {
 	go func() { waitCh <- cmd.Wait() }()
 
 	const deadline = 30 * time.Second
+	timer := time.NewTimer(deadline)
+	defer timer.Stop()
 	select {
 	case r := <-resultCh:
 		_ = ptyFile.Close()
@@ -792,12 +832,18 @@ func runOnPty(cmd *exec.Cmd, cols int) ([]byte, error) {
 			return nil, fmt.Errorf("crush session show: %w", r.err)
 		}
 		return r.out, nil
-	case <-time.After(deadline):
+	case <-timer.C:
 		_ = cmd.Process.Kill()
 		_ = ptyFile.Close()
 		<-waitCh
 		r := <-resultCh
 		return r.out, fmt.Errorf("crush session show timed out after %s", deadline)
+	case <-ctx.Done():
+		_ = cmd.Process.Kill()
+		_ = ptyFile.Close()
+		<-waitCh
+		r := <-resultCh
+		return r.out, ctx.Err()
 	}
 }
 
@@ -810,6 +856,16 @@ func parseCrushID(show string) string {
 		return m[1]
 	}
 	return ""
+}
+
+// truncID shortens a crush hash id to 12 hex chars — the length crush prints in
+// its `session show` ID: heading. Used for both display and clipboard so the
+// user sees and copies the same id.
+func truncID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
 }
 
 // --- layout ---------------------------------------------------------------
@@ -887,17 +943,24 @@ func (m *Model) rebuildResultsView() {
 		return
 	}
 	var b strings.Builder
-	m.itemHeights = m.itemHeights[:0]
 	leftContentW := m.leftW
 	truncate := m.detailOpen // only truncate when left pane is narrow
 	for i, r := range m.results {
 		lines := renderResult(i, r, m.selected == i, leftContentW, m.sessionIndex, m.maxScore, truncate)
+		// All results render the same number of lines (see renderResult's
+		// file-match fallback), so a fixed stride suffices and we avoid the
+		// per-item height tracking that the variable-height layout needed.
+		if i == 0 {
+			m.itemStride = len(lines) + 1 // +1 for the blank separator
+		}
 		for _, l := range lines {
 			b.WriteString(l)
 			b.WriteString("\n")
 		}
 		b.WriteString("\n")
-		m.itemHeights = append(m.itemHeights, len(lines)+1)
+	}
+	if len(m.results) == 0 {
+		m.itemStride = 0
 	}
 	m.resultsVP.SetContent(b.String())
 	if m.needScroll {
@@ -907,23 +970,17 @@ func (m *Model) rebuildResultsView() {
 }
 
 func (m *Model) scrollToSelection() {
-	if len(m.results) == 0 {
+	if len(m.results) == 0 || m.itemStride == 0 {
 		return
 	}
-	target := 0
-	for i := 0; i < m.selected && i < len(m.itemHeights); i++ {
-		target += m.itemHeights[i]
-	}
-	height := 1
-	if m.selected < len(m.itemHeights) {
-		height = m.itemHeights[m.selected]
-	}
+	target := m.selected * m.itemStride
+	height := m.itemStride
 	vh := m.resultsVP.Height
 	cur := m.resultsVP.YOffset
 	if target < cur {
 		m.resultsVP.SetYOffset(target)
 	} else if target+height > cur+vh {
-		m.resultsVP.SetYOffset(target - vh + height)
+		m.resultsVP.SetYOffset(max(0, target-vh+height))
 	}
 }
 
@@ -1091,6 +1148,18 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 	bodyPlain := cleanSnippet(r.BodySnippet)
 	if bodyPlain == "" {
 		bodyPlain = cleanSnippet(r.TitleSnippet)
+	}
+	// When the match hit only file-path columns (not title/body), there's no
+	// body excerpt to show. Use a placeholder so every search result renders
+	// the same number of lines — this lets the list use a fixed stride instead
+	// of per-item height tracking. Browse mode (all snippets empty) stays
+	// 2 lines since fileSnipPath is also empty there.
+	if bodyPlain == "" && fileSnipPath != "" {
+		if r.WrittenFilesSnippet != "" {
+			bodyPlain = styleDim.Render("matched in written file")
+		} else {
+			bodyPlain = styleDim.Render("matched in read file")
+		}
 	}
 
 	// Score color: red→green based on relative score.
@@ -1461,10 +1530,9 @@ func (m Model) sessionCount() int64 {
 	if m.sessionCountValid {
 		return m.sessionCountVal
 	}
-	n, err := m.idx.Stats()
-	if err == nil {
-		m.sessionCountVal = n
-		m.sessionCountValid = true
-	}
+	// Fallback (e.g. before first build completes). Don't cache here — the
+	// value receiver can't persist the write. The indexBuildMsg handler
+	// pre-caches the real count.
+	n, _ := m.idx.Stats()
 	return n
 }

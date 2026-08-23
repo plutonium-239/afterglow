@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 
 	"github.com/zeebo/xxh3"
@@ -19,13 +20,19 @@ type DB struct {
 }
 
 // Open opens a crush.db file in read-only mode. The source file is never
-// written to.
+// written to. MaxOpenConns is set to runtime.NumCPU() (min 2) to allow
+// concurrent reads during parallel index builds — the source DB is read-only
+// and SQLite WAL permits unlimited concurrent readers.
 func Open(path string) (*DB, error) {
 	conn, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout=5000")
 	if err != nil {
 		return nil, fmt.Errorf("open crushdb: %w", err)
 	}
-	conn.SetMaxOpenConns(2)
+	n := runtime.NumCPU()
+	if n < 2 {
+		n = 2
+	}
+	conn.SetMaxOpenConns(n)
 	if err := conn.Ping(); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("ping crushdb: %w", err)

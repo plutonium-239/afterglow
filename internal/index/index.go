@@ -22,11 +22,14 @@
 package index
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"afterglow/internal/crushdb"
 
@@ -157,8 +160,24 @@ func (i *Index) Stats() (int64, error) {
 	return n, err
 }
 
+// collectedSession is the result of collectSession, produced by a worker and
+// consumed by the single-goroutine inserter inside Build's transaction.
+type collectedSession struct {
+	index       int // position in the sessions slice, for stable ordering
+	session     crushdb.Session
+	body        string
+	writtenFiles string
+	readFiles   string
+	err         error
+}
+
 // Build incrementally indexes sessions from src that changed since the last run.
-func (i *Index) Build(src *crushdb.DB) (int, error) {
+// ctx cancels the build mid-flight; workers check ctx.Done() between sessions.
+// Collection (JSON parsing + source DB reads) is parallelized across a worker
+// pool; insertion into the FTS index is serialized in a single transaction
+// (SQLite writes are serial regardless). Workers feed results through a bounded
+// channel so memory is capped even for large rebuilds.
+func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 	since, err := i.LastIndexedAt()
 	if err != nil {
 		return 0, err
@@ -171,13 +190,61 @@ func (i *Index) Build(src *crushdb.DB) (int, error) {
 		return 0, nil
 	}
 
+	// Bounded channel: workers block when the inserter falls behind, capping
+	// memory at cap × max-tuple-size (a large body string can be ~1MB).
+	numWorkers := runtime.NumCPU()
+	if numWorkers < 1 {
+		numWorkers = 1
+	}
+	if numWorkers > len(sessions) {
+		numWorkers = len(sessions)
+	}
+	ch := make(chan collectedSession, numWorkers*2)
+
+	// Worker pool: each worker pulls session indices and collects them.
+	type job struct{ index int }
+	jobs := make(chan job, len(sessions))
+	for j := 0; j < len(sessions); j++ {
+		jobs <- job{index: j}
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for w := 0; w < numWorkers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+				s := sessions[j.index]
+				body, wf, rf, err := i.collectSession(src, s.ID)
+				ch <- collectedSession{
+					index:       j.index,
+					session:     s,
+					body:        body,
+					writtenFiles: wf,
+					readFiles:   rf,
+					err:         err,
+				}
+			}
+		}()
+	}
+	// Closer goroutine: once all workers finish, close the results channel
+	// so the inserter's range loop exits.
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+
 	tx, err := i.conn.Begin()
 	if err != nil {
 		return 0, fmt.Errorf("begin: %w", err)
 	}
 	defer tx.Rollback()
 
-	// Prepared statements reused across sessions.
 	updSession, err := tx.Prepare(`INSERT INTO sessions
 		(id,title,parent_session_id,message_count,prompt_tokens,completion_tokens,cost,created_at,updated_at)
 		VALUES (?,?,?,?,?,?,?,?,?)
@@ -211,16 +278,31 @@ func (i *Index) Build(src *crushdb.DB) (int, error) {
 	}
 	defer updIndexedAt.Close()
 
-	var newMax = since
-	for n, s := range sessions {
-		if s.UpdatedAt > newMax {
-			newMax = s.UpdatedAt
+	// Collect results keyed by index so insertion is in the same stable order
+	// as the sessions slice (deterministic FTS row order, reproducible indexes).
+	results := make([]collectedSession, len(sessions))
+	newMax := since
+	processed := 0
+	for r := range ch {
+		if r.err != nil {
+			// Drain remaining results so workers can exit (their jobs channel
+			// is already exhausted and close(ch) is pending from the closer
+			// goroutine). The transaction is rolled back via defer.
+			go func() {
+				for range ch {
+				}
+			}()
+			return r.index, fmt.Errorf("collect %s: %w", r.session.ID, r.err)
 		}
-		body, writtenFiles, readFiles, err := i.collectSession(src, s.ID)
-		if err != nil {
-			return n, fmt.Errorf("collect %s: %w", s.ID, err)
+		if r.session.UpdatedAt > newMax {
+			newMax = r.session.UpdatedAt
 		}
+		results[r.index] = r
+		processed++
+	}
 
+	for n, r := range results {
+		s := r.session
 		if _, err := updSession.Exec(s.ID, s.Title, s.ParentSessionID, s.MessageCount,
 			s.PromptTokens, s.CompletionTokens, s.Cost, s.CreatedAt, s.UpdatedAt); err != nil {
 			return n, fmt.Errorf("upsert session %s: %w", s.ID, err)
@@ -228,7 +310,7 @@ func (i *Index) Build(src *crushdb.DB) (int, error) {
 		if _, err := delFTS.Exec(s.ID); err != nil {
 			return n, fmt.Errorf("delete fts %s: %w", s.ID, err)
 		}
-		if _, err := insFTS.Exec(s.ID, s.Title, body, writtenFiles, readFiles); err != nil {
+		if _, err := insFTS.Exec(s.ID, s.Title, r.body, r.writtenFiles, r.readFiles); err != nil {
 			return n, fmt.Errorf("insert fts %s: %w", s.ID, err)
 		}
 		if _, err := updIndexedAt.Exec(s.ID, s.UpdatedAt); err != nil {
@@ -238,11 +320,11 @@ func (i *Index) Build(src *crushdb.DB) (int, error) {
 
 	if _, err := tx.Exec(`INSERT INTO meta(key,value) VALUES('last_indexed_at',?)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, fmt.Sprint(newMax)); err != nil {
-		return 0, fmt.Errorf("update last_indexed_at: %w", err)
+		return len(sessions), fmt.Errorf("update last_indexed_at: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit: %w", err)
+		return len(sessions), fmt.Errorf("commit: %w", err)
 	}
 	return len(sessions), nil
 }
