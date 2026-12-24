@@ -10,7 +10,8 @@ require (
 	github.com/creack/pty v1.1.24
 	github.com/muesli/reflow v0.3.0
 	github.com/paulilaaso/bit v0.4.0
-	github.com/walles/moor/v2 v2.16.3
+	github.com/walles/moor/v2 v2.19.0
+	github.com/walles/twin v0.9.3
 	github.com/zeebo/xxh3 v1.1.0
 	modernc.org/sqlite v1.54.0
 )
@@ -57,5 +58,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
-
-replace github.com/walles/moor/v2 => /Users/pu239/moor

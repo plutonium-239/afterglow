@@ -9,9 +9,10 @@ package tui
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -23,7 +24,7 @@ import (
 	"github.com/creack/pty"
 	ptruncate "github.com/muesli/reflow/truncate"
 	"github.com/walles/moor/v2/pkg/moor"
-	"github.com/walles/moor/v2/twin"
+	"github.com/walles/twin"
 
 	"afterglow/internal/crushdb"
 	"afterglow/internal/index"
@@ -215,18 +216,10 @@ type indexBuildMsg struct {
 // rescheduling instead of firing multiple searches).
 type searchTriggerMsg struct{ seq uint64 }
 
-// moorContentMsg carries the fetched `crush session show` output that will be
-// piped into moor via PageFromStreamWithScreen. The "ID:" line inside it gives
-// us the short crush hash id for display.
-type moorContentMsg struct {
-	id      string
-	content string
-	err     error
-}
-
-// moorDoneMsg is delivered when the embedded moor pager exits (user pressed q).
-// id identifies the session whose moor exited, so a stale done message from a
-// previously-closed session is ignored (tearing it down would clobber the new one).
+// moorDoneMsg is delivered when the embedded moor pager exits (user pressed q,
+// crush finished and moor saw EOF, or the detail pane was closed). id identifies
+// the session whose moor exited, so a stale done message from a
+// previously-closed session is ignored.
 type moorDoneMsg struct {
 	id  string
 	err error
@@ -300,44 +293,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.runSearch()
 		m.rebuildResultsView()
 		return m, nil
-
-	case moorContentMsg:
-		// crush session show output arrived; pipe it into moor.
-		if m.detailID != msg.id {
-			return m, nil // stale
-		}
-		if msg.err != nil {
-			m.status = "crush session show failed: " + msg.err.Error()
-			return m.closeDetail(), nil
-		}
-		if id := parseCrushID(msg.content); id != "" {
-			m.detailCrushID = truncID(id)
-		}
-		// Reuse the meta cached in openDetail; only the crush id changed, so no
-		// need to re-query SessionHeader.
-		m.rebuildDetailMeta2With(m.detailMetaRow)
-		// Start the embedded moor pager in a goroutine.
-		w := max(10, m.rightW-2)
-		h := max(1, m.height-1-1-2)
-		screen := newBubbleScreen(w, h)
-		screen.moorDone = make(chan struct{})
-		m.detailScreen = screen
-		content := msg.content
-		startMoor := func() tea.Msg {
-			err := moor.PageFromStreamWithScreen(
-				strings.NewReader(content),
-				screen,
-				moor.Options{NoLineNumbers: true, WrapLongLines: true},
-			)
-			// Signal moor's exit to screen.Close(): once closed, Close drops
-			// EventExit instead of spawning a blocking-sender goroutine that
-			// would leak (nobody drains events after moor returns).
-			close(screen.moorDone)
-			return moorDoneMsg{id: msg.id, err: err}
-		}
-		// Start moor in a goroutine and a render tick so bubbletea picks up
-		// moor's Show() calls.
-		return m, tea.Batch(startMoor, moorTick())
 
 	case moorDoneMsg:
 		// Ignore stale done messages from a previously-closed session —
@@ -549,14 +504,14 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonWheelUp:
 		if onRight && m.detailOpen && m.detailScreen != nil {
-			m.detailScreen.Events() <- twin.NewEventMouse(twin.MouseWheelUp)
+			m.detailScreen.Events() <- twin.EventMouse{Buttons: twin.MouseWheelUp}
 		} else {
 			m.resultsVP.LineUp(3)
 		}
 		return m, nil
 	case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonWheelDown:
 		if onRight && m.detailOpen && m.detailScreen != nil {
-			m.detailScreen.Events() <- twin.NewEventMouse(twin.MouseWheelDown)
+			m.detailScreen.Events() <- twin.EventMouse{Buttons: twin.MouseWheelDown}
 		} else {
 			m.resultsVP.LineDown(3)
 		}
@@ -697,14 +652,21 @@ func (m Model) handleDetailKeys(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// openDetail loads the conversation into the right pane by fetching
-// `crush session show` output and piping it into an embedded moor pager.
+// openDetail loads the conversation into the right pane by streaming
+// `crush session show` output through an embedded moor pager. The PTY reader
+// is passed directly to moor via PageFromStreamWithScreen — moor starts
+// rendering the first chunk before crush has finished writing, instead of
+// waiting for the full conversation to be buffered.
 func (m Model) openDetail(sessionID string) (tea.Model, tea.Cmd) {
 	// Tear down any previously-open detail so the pane shows the loading
 	// text instead of stale content while the new session fetches.
 	if m.detailScreen != nil {
 		m.detailScreen.Close()
 		m.detailScreen = nil
+	}
+	if m.detailCancel != nil {
+		m.detailCancel()
+		m.detailCancel = nil
 	}
 	meta, err := m.idx.SessionHeader(sessionID)
 	if err != nil {
@@ -726,16 +688,23 @@ func (m Model) openDetail(sessionID string) (tea.Model, tea.Cmd) {
 	m.focus = focusDetail
 	m.input.Blur()
 	m.layout()
-	// Fetch crush session show output via PTY. Size the PTY to the detail
-	// pane width (capped at 120) so crush wraps to what will actually be
-	// displayed — moor's WrapLongLines handles re-wrapping on resize.
-	cols := max(10, m.rightW-2)
+	// Create the moor screen now so it's ready to receive content as soon as
+	// the PTY stream starts. Size it to the detail pane.
+	w := max(10, m.rightW-2)
+	h := max(1, m.height-1-1-2)
+	screen := newBubbleScreen(w, h)
+	screen.moorDone = make(chan struct{})
+	m.detailScreen = screen
+	// Size the PTY to the detail pane width (capped at 120) so crush wraps to
+	// what will actually be displayed — moor's WrapLongLines handles
+	// re-wrapping on resize.
+	cols := max(10, m.rightW - 2)
 	if cols > 120 {
 		cols = 120
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.detailCancel = cancel
-	return m, m.fetchSessionShow(ctx, sessionID, cols)
+	return m, tea.Batch(m.startDetailStream(ctx, sessionID, cols, screen), moorTick())
 }
 
 // rebuildDetailMeta2With recomputes the "date · messages · id" suffix of the
@@ -750,112 +719,104 @@ func (m *Model) rebuildDetailMeta2With(meta index.SessionMeta) {
 		index.FormatTime(meta.CreatedAt), meta.MessageCount, id)
 }
 
-// fetchSessionShow runs `crush session show <id> --data-dir <dir>` on a PTY
-// sized to the detail pane so crush wraps to min(paneWidth, 120) and emits ANSI
-// colors natively. The output is piped into moor via PageFromStreamWithScreen.
-// ctx cancels the fetch (killing the crush subprocess) when the detail pane
-// closes before the fetch completes.
-func (m Model) fetchSessionShow(ctx context.Context, sessionID string, cols int) tea.Cmd {
+// startDetailStream runs `crush session show` on a PTY and pipes the PTY reader
+// directly into moor via PageFromStreamWithScreen. moor starts rendering the
+// first chunk before crush has finished writing — no full-conversation buffering.
+//
+// Lifecycle (three exit paths, all converge on moorDoneMsg):
+//   - crush exits naturally → moor reader gets EOF (via ptyEofReader) → moor returns.
+//   - user presses q in moor → moor returns → kill crush → close ptyFile.
+//   - user closes detail (esc/backspace) → closeDetail cancels ctx (kills crush)
+//     and calls screen.Close() (sends EventExit to moor) → moor returns.
+//
+// ctx is tied to detailCancel; closeDetail calls it. The 30s deadline guards
+// against a runaway crush process.
+func (m Model) startDetailStream(ctx context.Context, sessionID string, cols int, screen *bubbleScreen) tea.Cmd {
 	return func() tea.Msg {
-		select {
-		case <-ctx.Done():
-			return moorContentMsg{id: sessionID, err: ctx.Err()}
-		default:
-		}
 		path, err := exec.LookPath("crush")
 		if err != nil {
-			return moorContentMsg{id: sessionID, err: fmt.Errorf("crush not found on PATH: %w", err)}
+			return moorDoneMsg{id: sessionID, err: fmt.Errorf("crush not found on PATH: %w", err)}
 		}
 		cmd := exec.CommandContext(ctx, path, "session", "show", sessionID, "--data-dir", m.dataDir)
-		out, err := runOnPty(ctx, cmd, cols)
+		if cols < 40 {
+			cols = 40
+		}
+		const ptyRows = 10000
+		ptyFile, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(cols), Rows: uint16(ptyRows)})
 		if err != nil {
-			return moorContentMsg{id: sessionID, err: err}
+			return moorDoneMsg{id: sessionID, err: fmt.Errorf("start crush on pty: %w", err)}
 		}
-		return moorContentMsg{id: sessionID, content: string(out)}
+		defer ptyFile.Close()
+
+		// ptyEofReader wraps the PTY file so that read errors after the slave
+		// side closes (EIO on macOS, EOF on Linux) are translated to io.EOF.
+		// Without this, moor's stream reader sees EIO as a fatal error instead
+		// of "end of stream" and fails to render the last chunk.
+		reader := &ptyEofReader{f: ptyFile}
+
+		moorErr := make(chan error, 1)
+		go func() {
+			err := moor.PageFromStreamWithScreen(
+				reader,
+				screen,
+				moor.Options{NoLineNumbers: true, WrapLongLines: true},
+			)
+			close(screen.moorDone)
+			moorErr <- err
+		}()
+
+		waitCh := make(chan error, 1)
+		go func() { waitCh <- cmd.Wait() }()
+
+		const deadline = 30 * time.Second
+		timer := time.NewTimer(deadline)
+		defer timer.Stop()
+
+		select {
+		case <-waitCh:
+			// crush exited. Don't close ptyFile yet — the slave closing
+			// causes the reader to return EOF (via ptyEofReader), so moor
+			// drains remaining buffered data and finishes on its own.
+			// defer ptyFile.Close() handles cleanup after moor returns.
+			err = <-moorErr
+			return moorDoneMsg{id: sessionID, err: err}
+		case err = <-moorErr:
+			// moor exited (user pressed q); kill crush and reap it.
+			_ = cmd.Process.Kill()
+			<-waitCh
+			return moorDoneMsg{id: sessionID, err: nil}
+		case <-ctx.Done():
+			// detail pane closed; kill crush, close PTY so moor sees EOF.
+			_ = cmd.Process.Kill()
+			<-waitCh
+			ptyFile.Close()
+			err = <-moorErr
+			return moorDoneMsg{id: sessionID, err: ctx.Err()}
+		case <-timer.C:
+			_ = cmd.Process.Kill()
+			<-waitCh
+			ptyFile.Close()
+			err = <-moorErr
+			return moorDoneMsg{id: sessionID, err: fmt.Errorf("crush session show timed out after %s", deadline)}
+		}
 	}
 }
 
-// runOnPty runs cmd on a pseudo-terminal sized cols×rows and returns everything
-// the child writes. Rows are set very large so crush never spawns its own pager.
-// See AGENTS.md for the full rationale. ctx cancels the child process and
-// unblocks the read loop.
-func runOnPty(ctx context.Context, cmd *exec.Cmd, cols int) ([]byte, error) {
-	if cols < 40 {
-		cols = 40
-	}
-	const ptyRows = 10000
-	ptyFile, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(cols), Rows: uint16(ptyRows)})
+// ptyEofReader wraps a *os.File (PTY master) and translates any read error to
+// io.EOF. On macOS, when the PTY slave (crush) exits, the master Read returns
+// EIO — moor's stream reader checks `err == io.EOF` exactly and treats any
+// other error as fatal, so EIO must be translated. moor processes any returned
+// bytes before checking the error, so returning (n, io.EOF) is safe.
+type ptyEofReader struct {
+	f *os.File
+}
+
+func (r *ptyEofReader) Read(p []byte) (int, error) {
+	n, err := r.f.Read(p)
 	if err != nil {
-		return nil, fmt.Errorf("start crush on pty: %w", err)
+		return n, io.EOF
 	}
-	defer ptyFile.Close() // guard against fd leaks on panic between branches
-
-	type readResult struct {
-		out []byte
-		err error
-	}
-	resultCh := make(chan readResult, 1)
-	go func() {
-		var out []byte
-		buf := make([]byte, 8192)
-		for {
-			n, err := ptyFile.Read(buf)
-			if n > 0 {
-				out = append(out, buf[:n]...)
-			}
-			if err != nil {
-				resultCh <- readResult{out: out, err: err}
-				return
-			}
-		}
-	}()
-
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- cmd.Wait() }()
-
-	const deadline = 30 * time.Second
-	timer := time.NewTimer(deadline)
-	defer timer.Stop()
-	select {
-	case r := <-resultCh:
-		_ = ptyFile.Close()
-		<-waitCh
-		if r.err != nil && len(r.out) == 0 {
-			return nil, fmt.Errorf("crush session show: %w", r.err)
-		}
-		return r.out, nil
-	case err := <-waitCh:
-		_ = ptyFile.Close()
-		r := <-resultCh
-		_ = err
-		if len(r.out) == 0 && r.err != nil {
-			return nil, fmt.Errorf("crush session show: %w", r.err)
-		}
-		return r.out, nil
-	case <-timer.C:
-		_ = cmd.Process.Kill()
-		_ = ptyFile.Close()
-		<-waitCh
-		r := <-resultCh
-		return r.out, fmt.Errorf("crush session show timed out after %s", deadline)
-	case <-ctx.Done():
-		_ = cmd.Process.Kill()
-		_ = ptyFile.Close()
-		<-waitCh
-		r := <-resultCh
-		return r.out, ctx.Err()
-	}
-}
-
-// parseCrushID extracts the short crush hash id from the "ID:" header line that
-// `crush session show` prints. Empty if not found (we fall back to HashID).
-var crushIDRe = regexp.MustCompile(`(?m)^ID:\s+(\S+)`)
-
-func parseCrushID(show string) string {
-	if m := crushIDRe.FindStringSubmatch(show); len(m) >= 2 {
-		return m[1]
-	}
-	return ""
+	return n, nil
 }
 
 // truncID shortens a crush hash id to 12 hex chars — the length crush prints in
@@ -1322,35 +1283,35 @@ func teaKeyToTwinEvent(k tea.KeyMsg) twin.Event {
 	s := k.String()
 	switch s {
 	case "up":
-		return twin.NewEventKeyCode(twin.KeyUp)
+		return twin.EventKeyCode{KeyCode: twin.KeyUp}
 	case "down":
-		return twin.NewEventKeyCode(twin.KeyDown)
+		return twin.EventKeyCode{KeyCode: twin.KeyDown}
 	case "left":
-		return twin.NewEventKeyCode(twin.KeyLeft)
+		return twin.EventKeyCode{KeyCode: twin.KeyLeft}
 	case "right":
-		return twin.NewEventKeyCode(twin.KeyRight)
+		return twin.EventKeyCode{KeyCode: twin.KeyRight}
 	case "home", "ctrl+a":
-		return twin.NewEventKeyCode(twin.KeyHome)
+		return twin.EventKeyCode{KeyCode: twin.KeyHome}
 	case "end", "ctrl+e":
-		return twin.NewEventKeyCode(twin.KeyEnd)
+		return twin.EventKeyCode{KeyCode: twin.KeyEnd}
 	case "pgup", "ctrl+u":
-		return twin.NewEventKeyCode(twin.KeyPgUp)
+		return twin.EventKeyCode{KeyCode: twin.KeyPgUp}
 	case "pgdown", "ctrl+d", " ":
-		return twin.NewEventKeyCode(twin.KeyPgDown)
+		return twin.EventKeyCode{KeyCode: twin.KeyPgDown}
 	case "enter":
-		return twin.NewEventKeyCode(twin.KeyEnter)
+		return twin.EventKeyCode{KeyCode: twin.KeyEnter}
 	case "esc":
-		return twin.NewEventKeyCode(twin.KeyEscape)
+		return twin.EventKeyCode{KeyCode: twin.KeyEscape}
 	case "backspace":
-		return twin.NewEventKeyCode(twin.KeyBackspace)
+		return twin.EventKeyCode{KeyCode: twin.KeyBackspace}
 	case "delete":
-		return twin.NewEventKeyCode(twin.KeyDelete)
+		return twin.EventKeyCode{KeyCode: twin.KeyDelete}
 	}
 	// Runes: send the first rune as an EventRune. If bubbletea coalesced
 	// multiple runes (e.g. "jjj"), the caller (handleDetailKeys) sends each
 	// rune individually via sendRunesToMoor.
 	if k.Type == tea.KeyRunes && len(k.Runes) > 0 {
-		return twin.NewEventRune(k.Runes[0])
+		return twin.EventRune{Rune: k.Runes[0]}
 	}
 	return nil
 }
@@ -1362,7 +1323,7 @@ func teaKeyToTwinEvent(k tea.KeyMsg) twin.Event {
 func sendRunesToMoor(screen *bubbleScreen, runes []rune) {
 	for _, r := range runes {
 		select {
-		case screen.Events() <- twin.NewEventRune(r):
+		case screen.Events() <- twin.EventRune{Rune: r}:
 		default:
 		}
 	}

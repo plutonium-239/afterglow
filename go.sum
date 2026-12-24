@@ -102,6 +102,10 @@ github.com/stretchr/testify v1.10.0 h1:Xv5erBjTwe/5IxqUQTdXv5kgmIvbHo3QQyRwhJsOf
 github.com/stretchr/testify v1.10.0/go.mod h1:r2ic/lqez/lEtzL7wO/rwa5dbSLXVDPFyf8C91i36aY=
 github.com/ulikunitz/xz v0.5.16 h1:ld6NyySjx5lowVKwJvMRLnW5nxKX/xnpSiFYZ/Lxur0=
 github.com/ulikunitz/xz v0.5.16/go.mod h1:H9Rt/W6/Qj27PGauhQc6nfCDy7vHpzsOThBSaYDoEhw=
+github.com/walles/moor/v2 v2.19.0 h1:latIf1RLnfTwtoTwFgW1BIwS+mEvp6rALH7z/+izJUs=
+github.com/walles/moor/v2 v2.19.0/go.mod h1:i5Jc6jbmfm+98poU3uooeLbgx1VLGCc6Xsn6wlY6gaE=
+github.com/walles/twin v0.9.3 h1:nCH0PEfJ+mm+hf40RsPF/bWIyR+1rXk6AyzypGZUKXY=
+github.com/walles/twin v0.9.3/go.mod h1:3iGyRE6bnLVsQuIPMyW2i1YXe6e9VDjGHcAGOHi/mcA=
 github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e h1:JVG44RsyaB9T2KIHavMF/ppJZNG9ZpyihvCd0w101no=
 github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e/go.mod h1:RbqR21r5mrJuqunuUZ/Dhy/avygyECGrLceyNeo4LiM=
 github.com/zeebo/assert v1.3.0 h1:g7C04CbJuIDKNPFHmsk4hwZDO5O+kntRxzaUoNXj+IQ=

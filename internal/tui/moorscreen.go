@@ -6,7 +6,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/walles/moor/v2/twin"
+	"github.com/walles/twin"
 )
 
 // bubbleScreen implements twin.Screen for embedding moor inside a bubbletea
@@ -17,8 +17,8 @@ import (
 // Double-buffering: moor writes to the back buffer (cells) via Clear/SetCell.
 // Show() snapshots the back buffer into frontCells under the lock, so Render()
 // always reads a complete, consistent frame — never a half-updated grid mid-
-// redraw. This is the same pattern twin.UnixScreen uses (lastRendered snapshot
-// taken inside Show/showNLines, not during SetCell).
+// redraw. This is the same pattern twin's terminalScreen uses (lastRendered
+// snapshot taken inside Show/PrintLines, not during SetCell).
 type bubbleScreen struct {
 	mu sync.Mutex
 
@@ -70,7 +70,7 @@ func newBubbleScreen(width, height int) *bubbleScreen {
 
 func newCellGrid(width, height int) [][]twin.StyledRune {
 	cells := make([][]twin.StyledRune, height)
-	space := twin.NewStyledRune(' ', twin.StyleDefault)
+	space := twin.StyledRune{Rune: ' ', Style: twin.StyleDefault}
 	for row := range cells {
 		cells[row] = make([]twin.StyledRune, width)
 		for col := range cells[row] {
@@ -130,7 +130,7 @@ func (s *bubbleScreen) Close() {
 func (s *bubbleScreen) Clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	space := twin.NewStyledRune(' ', twin.StyleDefault)
+	space := twin.StyledRune{Rune: ' ', Style: twin.StyleDefault}
 	if len(s.cells) < s.height {
 		s.cells = make([][]twin.StyledRune, s.height)
 	}
@@ -156,7 +156,7 @@ func (s *bubbleScreen) SetCell(column int, row int, styledRune twin.StyledRune) 
 	}
 	w := styledRune.Width()
 	if column+w > s.width {
-		s.cells[row][column] = twin.NewStyledRune(' ', styledRune.Style)
+		s.cells[row][column] = twin.StyledRune{Rune: ' ', Style: styledRune.Style}
 		return w
 	}
 	s.cells[row][column] = styledRune
@@ -168,7 +168,7 @@ func (s *bubbleScreen) GetCell(column int, row int) twin.StyledRune {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if column < 0 || row < 0 || column >= s.width || row >= s.height {
-		return twin.NewStyledRune(' ', twin.StyleDefault)
+		return twin.StyledRune{Rune: ' ', Style: twin.StyleDefault}
 	}
 	return s.cells[row][column]
 }
@@ -183,9 +183,9 @@ func (s *bubbleScreen) Show() {
 	s.mu.Unlock()
 }
 
-// ShowNLines is like Show but only renders the first N lines. We treat it the
+// PrintLines is like Show but only renders the first N lines. We treat it the
 // same as Show since the host viewport handles clipping.
-func (s *bubbleScreen) ShowNLines(lineCountToShow int) {
+func (s *bubbleScreen) PrintLines(lineCountToShow int) {
 	s.Show()
 }
 
