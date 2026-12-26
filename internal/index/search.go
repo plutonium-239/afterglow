@@ -20,6 +20,15 @@ type Result struct {
 	BodySnippet         string
 	WrittenFilesSnippet string
 	ReadFilesSnippet    string
+	// DenseScore and SparseScore are the best scores of the session's chunks
+	// in the two semantic legs of SearchBlended, 0 when the leg did not
+	// return the session. FusedScore is its Reciprocal Rank Fusion score, 0
+	// when the results were not blended. For a session only the semantic
+	// legs found, Score is 0 and BodySnippet is its best chunk.
+	DenseScore  float64
+	SparseScore float64
+	FusedScore  float64
+	ChunkID     int64
 }
 
 // Search runs the user's free-text query against the conversations FTS5 table

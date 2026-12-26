@@ -12,6 +12,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -50,12 +52,18 @@ func main() {
 	}
 	defer idx.Close()
 
+	// The TUI loads the model files for semantic search while its loading
+	// screen is up, and searches by keywords alone if they cannot be loaded.
+	// ctx is cancelled when afterglow exits, which stops a download in flight.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	p := tea.NewProgram(
-		tui.New(src, idx, abs),
+		tui.New(src, idx, abs, ctx),
+		tea.WithContext(ctx),
 		tea.WithAltScreen(),
 		tea.WithMouseCellMotion(),
 	)
-	if _, err := p.Run(); err != nil {
+	if _, err := p.Run(); err != nil && !errors.Is(err, tea.ErrProgramKilled) {
 		fail("run: %v", err)
 	}
 }
