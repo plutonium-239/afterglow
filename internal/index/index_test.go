@@ -438,3 +438,26 @@ func TestVectorBlobIsLittleEndian(t *testing.T) {
 		t.Errorf("vectorBlob gave % x, want % x", got, want)
 	}
 }
+
+func TestSearchBodySnippetFromLongBody(t *testing.T) {
+	// Each filler is about 2,900 characters, so the body is far longer than a
+	// window and the only needle is in its middle message.
+	filler := strings.Repeat("intro paragraph lorem ipsum ", 100)
+	src, _ := openTestCrushDB(t, testSource{id: "s1", updatedAt: 3, texts: []string{
+		filler,
+		"We keep the needle in the third message of this session.",
+		filler,
+	}})
+	idx := openTestIndex(t)
+	if _, err := idx.Build(context.Background(), src); err != nil {
+		t.Fatal(err)
+	}
+	res, err := idx.Search("needle", 10)
+	if err != nil || len(res) != 1 {
+		t.Fatalf("search for needle: %+v, %v", res, err)
+	}
+	want := "…We keep the «needle» in the third message of this session.…"
+	if got := res[0].BodySnippet; got != want {
+		t.Errorf("body snippet is %q, want %q", got, want)
+	}
+}

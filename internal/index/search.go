@@ -3,6 +3,7 @@ package index
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -34,6 +35,9 @@ type Result struct {
 // Search runs the user's free-text query against the conversations FTS5 table
 // and returns up to limit results ordered by relevance (bm25, lower is better
 // so we negate for "higher score = better" intuition).
+//
+// The body excerpt of each result is built in Go from the stored body (see
+// excerpt), because snippet() on the body is slow on long conversations.
 func (i *Index) Search(query string, limit int) ([]Result, error) {
 	if strings.TrimSpace(query) == "" {
 		return nil, nil
@@ -55,7 +59,6 @@ func (i *Index) Search(query string, limit int) ([]Result, error) {
 			COALESCE(s.created_at,0),
 			COALESCE(s.updated_at,0),
 			substring(snippet(conversations, 1, '«', '»', '…', 8), 1, 160) AS title_snip,
-			substring(snippet(conversations, 2, '«', '»', '…', 40), 1, 400) AS body_snip,
 			substring(replace(replace(c.written_files, char(10), ' '), char(13), ' '), 1, 200) AS wfiles_snip,
 			substring(replace(replace(c.read_files, char(10), ' '), char(13), ' '), 1, 200) AS rfiles_snip
 		FROM conversations c
@@ -77,13 +80,71 @@ func (i *Index) Search(query string, limit int) ([]Result, error) {
 		var r Result
 		if err := rows.Scan(&r.SessionID, &r.Title, &r.Score, &r.MessageCount,
 			&r.CreatedAt, &r.UpdatedAt,
-			&r.TitleSnippet, &r.BodySnippet,
+			&r.TitleSnippet,
 			&r.WrittenFilesSnippet, &r.ReadFilesSnippet); err != nil {
 			return nil, fmt.Errorf("scan result: %w", err)
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := i.addBodyExcerpts(out, queryWords(query)); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// addBodyExcerpts replaces the body snippet of every result with an excerpt
+// built in Go. The bodies of all results are read in one statement, then the
+// excerpts are built by a few goroutines at once, because finding the words
+// in a long conversation is the slow part.
+func (i *Index) addBodyExcerpts(results []Result, words []string) error {
+	if len(results) == 0 {
+		return nil
+	}
+	args := make([]any, len(results))
+	var marks strings.Builder
+	for n, r := range results {
+		if n > 0 {
+			marks.WriteByte(',')
+		}
+		marks.WriteByte('?')
+		args[n] = r.SessionID
+	}
+	rows, err := i.conn.Query(`SELECT session_id, body FROM conversations WHERE session_id IN (`+marks.String()+`)`, args...)
+	if err != nil {
+		return fmt.Errorf("read bodies: %w", err)
+	}
+	defer rows.Close()
+	bodies := make(map[string]string, len(results))
+	for rows.Next() {
+		var id, body string
+		if err := rows.Scan(&id, &body); err != nil {
+			return fmt.Errorf("scan body: %w", err)
+		}
+		bodies[id] = body
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read bodies: %w", err)
+	}
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range min(excerptWorkers, len(results)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for n := range jobs {
+				results[n].BodySnippet = excerpt(bodies[results[n].SessionID], words, excerptWidth)
+			}
+		}()
+	}
+	for n := range results {
+		jobs <- n
+	}
+	close(jobs)
+	wg.Wait()
+	return nil
 }
 
 // SessionMeta is the session row joined with its file lists for the detail
@@ -119,7 +180,7 @@ func (i *Index) SessionHeader(id string) (SessionMeta, error) {
 // neutralizes their special meaning, so a user cannot accidentally craft a
 // malformed or overly broad query; searches stay substring style.
 func BuildMatchExpr(query string) string {
-	tokens := strings.Fields(query)
+	tokens := queryWords(query)
 	var parts []string
 	for _, tok := range tokens {
 		t := strings.TrimSpace(tok)
