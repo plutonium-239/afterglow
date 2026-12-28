@@ -14,11 +14,16 @@ The original project spec lives in `TASK.md`; `README.md` is the user-facing doc
 go build -o afterglow .        # build the binary into ./afterglow
 go run . [path/to/crush.db]   # build + run in one step (default db: .crush/crush.db)
 go vet ./...                  # there is no linter config; use go vet
-go test ./...                 # the suite is tiny (tmpunit was a one-off); add real tests next to code
+go test ./...                 # plain unit tests, fast, no model files needed
+go test -race ./...          # the same with the race detector
+# Tests behind the `fixtures` build tag need the model files and the sample
+# crush.db; they skip when the files are absent.
+go test -race -tags fixtures ./internal/models/
+go test -tags fixtures -run TestQueryComparison -v ./internal/index/
 ```
 
-- No CGO is required. SQLite is `modernc.org/sqlite` (pure Go) with FTS5 enabled by default — do not swap in `mattn/go-sqlite3`, it would break the no-CGO build and the FTS5 `porter trigram` tokenizer usage.
-- Go 1.25+ is required (`go.mod` pins `go 1.25.4`).
+- No CGO is required. SQLite is `modernc.org/sqlite` (pure Go) with FTS5 enabled by default — do not swap in `mattn/go-sqlite3`, it would break the no-CGO build and the FTS5 `porter trigram` tokenizer usage. Keep it at v1.54.0, which includes the `vec` extension.
+- Go 1.27 or newer is required (`go 1.27` in `go.mod`), because GoMLX needs it. That line is a minimum version, not a pin: raise it when a dependency needs a newer Go.
 - Runtime deps on PATH: `crush` (for the session view and `--session` resume) and `moor` (embedded as a Go library for the in-conversation pager). afterglow degrades gracefully if `crush` is missing.
 - `go.mod` has a `replace` directive pointing `github.com/walles/moor/v2` at a local fork (`/Users/pu239/moor`) on branch `pu239/embed-custom-screen`. The fork adds `PageFromStreamWithScreen` (accepts a custom `twin.Screen`) and `NewEventRune`/`NewEventKeyCode`/`NewEventMouse` constructors. Do not remove the `replace` or upgrade moor without rebasing the fork.
 
@@ -29,9 +34,20 @@ main.go                        entry point: arg parsing, opens src + index, runs
 internal/crushdb/              READ-ONLY reader for a crush.db
   reader.go                     DB handle, schema verify, sessions/messages/files queries, HashID/ShortID
   parts.go                      message-parts JSON parsing for indexing (PartsExtract)
-internal/index/                sidecar FTS5 index builder + searcher
+internal/index/                sidecar index: FTS5 keyword index + chunk vectors and terms
   index.go                      schema + migration, Open/Close, incremental Build, collectSession
   search.go                     Search, ListRecent, ListOldest, BuildMatchExpr, FormatTime
+  excerpt.go                    body excerpt built in Go: excerpt, queryWords
+  blended.go                    SearchBlended and Reciprocal Rank Fusion
+  chunk.go                      chunkSession: cutting a session's text into pieces
+  embedder.go                   Embedder, SetEmbedder, vectorBlob, NearestChunks, ChunksByTerms
+internal/models/               tokenizer and embedding models for semantic search
+  tokenizer.go                  tokenizer.json loader and Encode (via gomlx go-huggingface)
+  dense.go                      blink-code: token id lookup, mean pooling, normalization
+  sparse.go                     shimmer: document and query vectors as weighted terms
+  safetensors.go                reader for the model.safetensors files
+  files.go                      pinned model files: sha256 check, download, cache, LoadModels
+  testdata/make_fixtures.py     writes the parity fixtures from the Python reference
 internal/tui/                  bubbletea UI
   tui.go                        root model, Update/View, layout, results + embedded-moor detail view
   moorscreen.go                 bubbleScreen: twin.Screen impl that renders to a string for bubbletea
@@ -50,10 +66,10 @@ The source `crush.db` keys sessions by UUID, but crush's UI and CLI use a short 
 
 ## Architecture and data flow
 
-1. **`main.go`** resolves the db path (default `.crush/crush.db`, relative to the current directory), opens the source read-only via `crushdb.Open`, verifies the schema, derives the sidecar index path by stripping `.db`/`.sqlite`/`.sqlite3` and appending `.afterglow.idx`, opens it via `index.Open`, and starts the bubbletea program with `tea.WithAltScreen` + `tea.WithMouseCellMotion`.
-2. **Loading phase** (`tui.go` `phaseLoading`): `Init` batches a spinner tick with `startIndexBuild`, which calls `index.Build` synchronously. On `indexBuildMsg` the model flips to `phaseBrowse` and runs an initial empty-query search.
-3. **Index build** (`index.Build`): incremental. It reads `meta.last_indexed_at` and asks the source DB for sessions with `updated_at > since`. Collection (JSON parsing + source DB reads) is parallelized across a worker pool (`runtime.NumCPU()` goroutines); results feed through a bounded channel to a single-goroutine inserter that upserts into the `sessions` table, deletes+reinserts into the `conversations` FTS5 table, and tracks in `indexed_at`, all in one transaction. `last_indexed_at` is advanced to the max `updated_at` seen. `Build` accepts a `context.Context` so it can be cancelled on quit.
-4. **Search** (`index.Search`): builds an FTS5 MATCH expression from the user's free-text query (see "FTS5 query building" below), runs a JOIN against the `sessions` table for metadata, ranks by negated `bm25()` with column weights `[0, 2.0, 1.0, 4.0, 0.4]` (title, body, written_files, read_files), and returns snippet excerpts.
+1. **`main.go`** resolves the db path (default `.crush/crush.db`, relative to the current directory), opens the source read-only via `crushdb.Open`, verifies the schema, derives the sidecar index path by stripping `.db`/`.sqlite`/`.sqlite3` and appending `.afterglow.idx`, opens it via `index.Open`, and starts the bubbletea program with `tea.WithAltScreen` + `tea.WithMouseCellMotion`. One context is passed to both the program and the TUI and is cancelled when afterglow exits.
+2. **Loading phase** (`tui.go` `phaseLoading`): `Init` batches a spinner tick with a chain of commands. First the model cache is checked (`models.MissingModelFiles`); files that are missing are downloaded (`models.EnsureModels`) and then loaded (`models.LoadModels`). Each step names itself on the loading screen. Whatever fails, the index build starts next (`startIndexBuild`, which calls `index.Build` synchronously) and the reason is shown as `semantic: off (...)`. On `indexBuildMsg` the model flips to `phaseBrowse` and runs an initial empty-query search.
+3. **Index build** (`index.Build`): incremental. It reads `meta.last_indexed_at` and asks the source DB for sessions with `updated_at > since`. Collection (JSON parsing + source DB reads) and, when an embedder is set, chunking and embedding, run in a worker pool (`runtime.NumCPU()` goroutines), because tokenizing is the slow part (about 0.7 ms per piece); results feed through a bounded channel to a single-goroutine inserter that upserts into the `sessions` table, deletes+reinserts into the `conversations` FTS5 table, replaces the session's `chunks`, `chunk_vectors` and `chunk_terms` rows, and tracks in `indexed_at`, all in one transaction. `last_indexed_at` is advanced to the max `updated_at` seen. `Build` accepts a `context.Context` so it can be cancelled on quit.
+4. **Search** (`index.SearchBlended`, which `runSearch` calls): the keyword leg is `index.Search`, which builds an FTS5 MATCH expression from the user's free-text query (see "FTS5 query building" below), runs a JOIN against the `sessions` table for metadata, ranks by negated `bm25()` with column weights `[0, 2.0, 1.0, 4.0, 0.4]` (title, body, written_files, read_files), and returns snippet excerpts. The title and file snippets come from SQLite's `snippet()`; the body excerpt is built in Go from the stored text (see "Known slow keyword queries"). When an embedder is set and chunks are stored, the dense and sparse legs are fused with it (see "Semantic search").
 5. **Browse**: empty query calls `ListRecent` (newest `updated_at` first); the stable `#N` numbering shown next to each result comes from `ListOldest`, rebuilt on empty-query so new conversations append at the end without renumbering existing ones.
 6. **Detail view**: opens a session in the right pane, which expands to ~70% width (`detailProportion`) and grows to **full terminal height** (the header moves into the left pane). afterglow does **not** render the conversation itself; it runs `crush session show <id> --data-dir <dir>` on a PTY (see gotcha below) and pipes the PTY reader **directly** into an **embedded moor pager** via `moor.PageFromStreamWithScreen`. moor starts rendering the first chunk before crush has finished writing — no full-conversation buffering. `startDetailStream` manages the lifecycle: crush exits → close PTY → moor sees EOF; user presses q → moor returns → kill crush; detail closed → context cancel + EventExit → both converge. A 16ms tick (`moorTickMsg`) causes bubbletea to re-render and pick up moor's latest output. `openInCrush` (`Ctrl-O`) runs `crush --session <id> --data-dir <dir>` via `tea.ExecProcess`. When the detail pane is focused, all keys except `ctrl+c`, `ctrl+o`, `ctrl+y`, and `tab` are forwarded to moor; moor handles `q` (exit), `esc` (cancel search), `/` (search), `&` (filter), scrolling, etc.
 
@@ -71,7 +87,67 @@ Result scores are shown as a **percentage of the strongest hit** in the result s
 
 ### Index schema versioning
 
-`index.schemaVersion` (currently **3**) is stored in the `meta` table. On `Open`, `migrateSchema` drops every index table when the stored version differs from the current one, then `schema` is re-applied and a full rebuild repopulates it. So changing the schema or tokenizer just requires bumping `schemaVersion` — no manual `.afterglow.idx` deletion needed.
+`index.schemaVersion` (currently **4**) is stored in the `meta` table. On `Open`, `migrateSchema` drops every index table when the stored version differs from the current one, then `schema` is re-applied and a full rebuild repopulates it. So changing the schema or tokenizer just requires bumping `schemaVersion` — no manual `.afterglow.idx` deletion needed.
+
+## Semantic search
+
+Every non-empty query is answered by three legs: keywords (`Search`), dense vectors (`NearestChunks`) and sparse terms (`ChunksByTerms`). `PLAN-semantic-search.md` holds the decisions; this is how the code follows them.
+
+### Model files
+
+- Two models, pinned by revision with the sha256 of each file in `models/files.go`: `minishlab/blink-code-16M-int8` (dense, 256 dimensions) and `minishlab/shimmer` (sparse). About 18MB in total.
+- They are downloaded once from `https://huggingface.co/<repo>/resolve/<revision>/<file>` into `<cache>/afterglow/models/<repo with / replaced by -->/<revision>/`. The cache directory comes from `xdg.CacheHome`. A file is used only if its sha256 matches; a wrong or missing file is downloaded to a temporary file, checked and renamed into place. Nothing is embedded in the binary.
+- `main.go` runs no model code itself. The TUI loads the models in commands during the loading phase, so the screen can show progress, and continues with keyword-only search when loading fails. Search then behaves exactly as before the models existed.
+- The two tokenizers have different vocabularies (62,500 tokens for blink-code, 30,001 for shimmer), so there are two `Tokenizer` instances.
+
+### Chunks and their storage
+
+- `chunkSession` (`chunk.go`) cuts the per-message texts of a session in order. Pieces are about 800 characters. A cut sits after the last paragraph break before the limit, else after the last line break, else at the limit itself on a character boundary, so a multi-byte character is never split. A cut never sits within 200 characters of the start of a piece. A leftover under 200 characters is joined to the previous piece unless it is the only piece.
+- The schema (version 4) adds `chunks(rowid, session_id, ordinal, text)`, `chunk_vectors` (a vec0 table, `float[256]` with cosine distance, rowid equal to the chunk rowid) and `chunk_terms(term, chunk, weight)`. `chunk_vectors` needs the blank import of `modernc.org/sqlite/vec`, which `index.go` has. Vectors are passed as little-endian float32 blobs (`vectorBlob`).
+- vec0 rejects `INSERT OR REPLACE` on an existing rowid, so replacing a session's chunks is always a delete followed by an insert.
+- `meta.embedded` is set to `1` when a build with an embedder commits. When an embedder is set and the key is absent, `Build` indexes every session again, which fills the chunks of an index that was built without models. A build that fails or is cancelled does not set the key.
+- For the sample database: about 7,700 pieces, a 64MB index file, and about 10 seconds for the first build on 60 conversations.
+
+### Ranking
+
+- The keyword leg returns up to `limit` sessions. Each semantic leg looks at the nearest `3 * limit` pieces, at least 100 and at most 300, and keeps each session's best piece.
+- `fuseRanks` merges the three lists with Reciprocal Rank Fusion: a session scores `1 / (60 + rank)` in every list it is in, rank counted from 1. Equal scores go to the better keyword rank, then to the lower session id, so the order is deterministic. No rule puts keyword matches first. The user chose this on purpose; do not add one.
+- A session only the semantic legs found gets `Score` 0, its best piece as `BodySnippet`, and a `~` before its title in the list. `DenseScore` is the cosine similarity of its best piece and `SparseScore` the weight sum.
+- In a blended result set the score column shows the fused rank score as a percentage of the top result, and the red-to-green colour follows it. Without models it still shows the keyword score in the same form.
+
+### Fixture tests and parity
+
+- The `fixtures` build tag marks tests that need the real model files. They read them from the Hugging Face cache at `~/.cache/huggingface/hub/models--minishlab--blink-code-16M-int8/snapshots/fab6ed20c9564d7c2b285cabcb977b21544bcd2c/` and `~/.cache/huggingface/hub/models--minishlab--shimmer/snapshots/5340bba846fb05cd1f1b8f027f2659f5fdbf2f06/`, and skip when the files are absent. `TestQueryComparison` also needs `crush.db`.
+- The plain test run stays fast and works offline. It uses a fake embedder (`fakeEmbedder` in `index_test.go`).
+- The parity fixtures in `internal/models/testdata` are made by the Python reference: `uv run python internal/models/testdata/make_fixtures.py`, run from the repo root. It needs the `model2vec` and `tokenizers` packages in the `uv` environment.
+- Parity results: token ids are exactly the Python ones on 203 texts for both tokenizers. Dense vectors differ from the reference by at most 3e-08 in any dimension (the test allows 1e-6). Sparse weights differ by at most a relative 1e-4 (the test's limit).
+
+### Body excerpts are built in Go
+
+Keyword queries used to take seconds because SQLite built the excerpt under each result. The cause was not the query builder or common words: the MATCH and the bm25 ranking take 1 to 6 ms. Nearly all the time went into the FTS5 `snippet()` call on the `body` column, whose cost grows with the length of the matched conversation (about 3 seconds for one of 1.2MB).
+
+`Search` (`search.go`) no longer asks SQLite for the body excerpt. It reads the stored body of every result in one statement (about 1 ms for up to 3MB) and builds the excerpt with `excerpt` in `internal/index/excerpt.go`:
+
+- The words are the ones `BuildMatchExpr` quotes (`queryWords`). Every occurrence of every word is found, ignoring case and accents as the trigram index does. Matching uses `golang.org/x/text/search`; when the word and the text are both ASCII, a plain byte search finds the same occurrences in a fraction of the time (1 to 2 ms instead of 16 to 29 ms for 1MB and one word). Every body of the sample database contains characters outside ASCII, so there the matcher is used.
+- A window of 200 characters is swept over the occurrences with two pointers and a counter per word. The window with the most different words wins; ties go to the window with more occurrences, then to the earlier one.
+- The window is then stretched to end at a sentence end or line break within 40 characters of either side, as long as the excerpt stays under 1.5 times the width, and no matched word is dropped. It never cuts a multi-byte character. A text at most 1.5 times the width long is returned whole.
+- Query words are wrapped in the existing `« »` markers, `…` marks the sides where text was cut, and the result is at most 400 runes.
+- When no word is found (a word shorter than 3 characters cannot match the index, or the match came from another column), the excerpt is the first 200 characters of the body, ending at a line break where possible.
+- The excerpts are built by at most 8 goroutines. `Search` has no context, so there is nothing to cancel.
+
+Results and their order are the same as before; only the excerpt text changed. Measured on the sample database, median of 5 runs, an index built without models:
+
+| Query | Before | Now, 50 results | Now, 200 results |
+| --- | ---: | ---: | ---: |
+| the conversation where we discussed the database schema | 9.5 s | 103 ms | 105 ms |
+| fix the login bug | 2.75 s | 74 ms | 75 ms |
+| database schema migration | 0.41 s | 56 ms | 56 ms |
+| forgot password handler | 0.21 s | 55 ms | 54 ms |
+| make the loading indicator move | 0.22 s | 24 ms | 23 ms |
+| handleCreateSubmit | 26 ms | 4 ms | 5 ms |
+| add_user_form | 0.14 ms | 0.14 ms | 0.14 ms |
+
+The remaining time is the word search in the longest conversations: one body of 1.2MB takes about 100 to 120 ms for the seven words of the first query, and the other bodies are searched in parallel with it. The title, written-files and read-files snippets stayed in the SQL query; measured together they add at most 1 ms to the rows alone (both 1 to 6 ms depending on the query).
 
 ## Embedded moor pager
 

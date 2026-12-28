@@ -4,7 +4,8 @@ A terminal UI for searching conversations stored in a
 [`charmbracelet/crush`](https://github.com/charmbracelet/crush) database
 (`crush.db`). It parses the crush database, builds a full-text search index over
 your conversations, and lets you search them by message text and the files that
-were written/edited.
+were written/edited. Every search also looks at the **meaning** of what you typed,
+so a conversation turns up even when it shares no word with your query.
 
 The source `crush.db` is opened **read-only** and is never modified. A sidecar
 FTS5 index is written next to it (`<name>.afterglow.idx`).
@@ -15,7 +16,8 @@ FTS5 index is written next to it (`<name>.afterglow.idx`).
 go build -o afterglow .
 ```
 
-No CGO is required (`modernc.org/sqlite` is a pure-Go SQLite with FTS5 enabled
+Go 1.27 or newer is required (the embedding models run on GoMLX). No CGO is
+required (`modernc.org/sqlite` is a pure-Go SQLite with FTS5 enabled
 by default). The ASCII title banner is rendered with the
 [`bit`](https://github.com/paulilaaso/bit) ansifonts library: the `kubasta`
 font, 2-pixel character spacing, a pink→blue gradient, a 1-pixel shadow at full
@@ -30,9 +32,16 @@ styled title.
 # default path: .crush/crush.db
 ```
 
-On first launch it builds the index (a second or two for a typical crush.db);
-subsequent runs are incremental — only sessions whose `updated_at` advanced are
+On first launch it builds the index. The keyword part (sqlite FTS5) takes a second or two for a
+typical crush.db; when the embedding models are available every conversation is also cut into
+pieces of about 800 characters and encoded, which takes about 10 seconds for a
+sample database of 60 conversations (the encoding runs across all CPU cores).
+Subsequent runs are incremental — only sessions whose `updated_at` advanced are
 re-indexed.
+
+To rebuild the index from scratch, simply delete the `.afterglow.idx` file. The index
+format has a version; when a new release changes it, the old index
+is dropped and rebuilt automatically on the next start.
 
 ### Companion tools
 
@@ -40,6 +49,45 @@ The conversation view is delegated to crush itself, so `crush` must be on your
 `PATH`. Search/filter inside a conversation uses [`moor`](https://github.com/walles/moor)
 if installed (`brew install moor`); without it you still get the scrollable
 crush-rendered view, just no moor pager.
+
+## Search
+
+Each query is answered three ways and the three lists are merged:
+
+- **Keywords**: the exact text, including code identifiers and file paths.
+- **Dense vectors**: a small embedding model (`blink-code`) finds pieces of
+  conversation with a similar meaning.
+- **Sparse terms**: a second model (`shimmer`) finds pieces that share the
+  model's weighted terms with the query.
+
+afterglow merges the three lists by rank using Rank Reciprocal Fusion (RRF). A conversation gets `1 / (60 + rank)`
+points from each list it is in, rank 1 being the top, and afterglow adds them up.
+All three lists count the same, so a phrase that describes what you meant can
+outrank a match on a single keyword.
+_I'm working on a much better way to combine these results than RRF._
+
+### Model files
+
+The two models are downloaded once from Hugging Face (about 18MB in total, pinned
+to one revision and checked by sha256) into the cache folder, for example
+`~/Library/Caches/afterglow/models` on macOS or
+`~/.cache/afterglow/models` on Linux. After that no network access is needed.
+If the files are missing, cannot be downloaded or cannot be loaded, afterglow
+continues with keyword-only search, which works exactly as before.
+
+### Reading the results
+
+- The status line at the top of the results says `semantic: on`, or
+  `semantic: off` with the reason when the models are unavailable.
+- A `~` before the title marks a conversation that no keyword matched: only its
+  meaning was close to the query. Its excerpt is the piece of the conversation
+  that matched best.
+- The percentage next to each result is its rank score as a share of the top
+  result, 100% for the best one.
+- The excerpt under each result shows the words you searched for, taken from
+  the part of the conversation where they sit closest together. afterglow builds
+  it itself, so a very long conversation no longer slows a search down. 
+  (it turned out sqlite fts5 was very slow on this task)
 
 ## Keys
 
@@ -51,21 +99,21 @@ reflowed.
 
 Search is debounced (~160ms) so fast typing only fires one search.
 
-| Key            | Action                                  |
-| -------------- | --------------------------------------- |
-| `/`            | Focus the search box                    |
-| type           | Live-filter results (debounced)         |
-| `↑` / `↓`      | Move selection (left pane)             |
-| `Enter`        | Open the conversation in the right pane |
-| `Tab`          | Switch focus between panes             |
-| `j` / `k`      | Scroll the conversation (detail pane)   |
-| `g` / `G`      | Top / bottom of conversation            |
-| `Ctrl-↑` / `Ctrl-↓`| Page up / down                          |
-| `m`            | Page the conversation through `moor` (search/filter) |
-| `y`            | Copy the session id to the clipboard    |
-| `Ctrl-O`       | Open the current session in `crush`     |
-| `Backspace`    | Close the conversation pane (back to search) |
-| `q`            | Quit                                    |
+| Key                 | Action                                               |
+|---------------------|------------------------------------------------------|
+| `/`                 | Focus the search box                                 |
+| type                | Live-filter results (debounced)                      |
+| `↑` / `↓`           | Move selection (left pane)                           |
+| `Enter`             | Open the conversation in the right pane              |
+| `Tab`               | Switch focus between panes                           |
+| `j` / `k`           | Scroll the conversation (detail pane)                |
+| `g` / `G`           | Top / bottom of conversation                         |
+| `Ctrl-↑` / `Ctrl-↓` | Page up / down                                       |
+| `m`                 | Page the conversation through `moor` (search/filter) |
+| `y`                 | Copy the session id to the clipboard                 |
+| `Ctrl-O`            | Open the current session in `crush`                  |
+| `Backspace`         | Close the conversation pane (back to search)         |
+| `q`                 | Quit                                                 |
 
 ### Mouse
 
@@ -99,12 +147,12 @@ in the header works with `crush session show`/`--session`.
 One FTS5 row per session, with weighted columns so `bm25` ranking prefers written
 files over merely-read ones:
 
-| column        | source                              | bm25 weight |
-| ------------- | ----------------------------------- | -----------: |
-| `title`       | session title                       | 2.0          |
-| `body`        | message `text` + `reasoning` parts | 1.0          |
-| `written_files` | distinct paths from the `files` table + write/edit/multiedit tool calls | 4.0 |
-| `read_files`  | distinct paths from `read_files` + `view`/binary attachment paths | 0.4 |
+| column          | source                                                                  | bm25 weight |
+|-----------------|-------------------------------------------------------------------------|------------:|
+| `title`         | session title                                                           |         2.0 |
+| `body`          | message `text` + `reasoning` parts                                      |         1.0 |
+| `written_files` | distinct paths from the `files` table + write/edit/multiedit tool calls |         4.0 |
+| `read_files`    | distinct paths from `read_files` + `view`/binary attachment paths       |         0.4 |
 
 Large/noisy payloads (tool results, shell output, base64 attachment bodies) are
 deliberately **not** indexed.
@@ -122,11 +170,17 @@ whitespace-separated token as a phrase and AND-ing them, so every token must
 appear (after stemming) in at least one indexed column. Result scores are shown
 as a percentage of the strongest hit in the result set.
 
+Besides the keyword index, the index file stores the conversation pieces
+(`chunks`) with a dense vector for each (`chunk_vectors`, a vec0 table) and their
+sparse terms (`chunk_terms`). For the sample database (60 conversations) this makes the file about
+64MB.
+
 ## Project layout
 
 ```
 main.go                     entry point
 internal/crushdb/           read-only reader for a crush.db
-internal/index/             FTS5 index builder + searcher
+internal/index/             FTS5 index + chunk vectors and terms, builder + searcher
+internal/models/            tokenizer and the two embedding models, model file download
 internal/tui/               bubbletea TUI (search, results, detail view)
 ```

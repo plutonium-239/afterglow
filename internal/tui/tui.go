@@ -28,6 +28,7 @@ import (
 
 	"afterglow/internal/crushdb"
 	"afterglow/internal/index"
+	"afterglow/internal/models"
 )
 
 // phase controls the active screen.
@@ -112,12 +113,12 @@ type Model struct {
 	spinner spinner
 
 	// search / results
-	input       textinput.Model
-	results     []index.Result
-	selected    int
-	itemStride  int // rows per result item (rendered lines + 1 separator)
-	resultsVP   viewport.Model
-	needScroll  bool
+	input      textinput.Model
+	results    []index.Result
+	selected   int
+	itemStride int // rows per result item (rendered lines + 1 separator)
+	resultsVP  viewport.Model
+	needScroll bool
 
 	// debounced search
 	pending   string // query typed but not yet executed
@@ -132,21 +133,32 @@ type Model struct {
 	// the detail pane closes (esc/backspace/reopen) so the subprocess is killed
 	// instead of running to its 30s deadline.
 	detailCancel  context.CancelFunc
-	detailScreen   *bubbleScreen
-	detailID       string        // session UUID (the index key, also accepted by crush)
-	detailCrushID  string        // short crush hash id for display, from crush session show
-	detailTitle    string
-	detailMeta     string // "#N" — shown before the title
-	detailMeta2    string // "date  ·  messages  ·  id" — shown after the title
-	detailMetaRow  index.SessionMeta // cached from openDetail; reused when the crush id arrives
-	detailOpen     bool
-	focus          focus
+	detailScreen  *bubbleScreen
+	detailID      string // session UUID (the index key, also accepted by crush)
+	detailCrushID string // short crush hash id for display, from crush session show
+	detailTitle   string
+	detailMeta    string            // "#N" — shown before the title
+	detailMeta2   string            // "date  ·  messages  ·  id" — shown after the title
+	detailMetaRow index.SessionMeta // cached from openDetail; reused when the crush id arrives
+	detailOpen    bool
+	focus         focus
 
 	width, height int
 	leftW, rightW int
 
 	err    error
 	status string // transient status line (e.g. crush exit message)
+
+	// ctx is the program's context. Cancelling it stops a model download in
+	// progress when afterglow quits.
+	ctx context.Context
+	// semantic is what the status line says about semantic search: "on",
+	// "off (reason)", or "" until the models were loaded or given up on.
+	semantic string
+	// loadingStatus names the step the loading screen is on.
+	loadingStatus string
+	// blended is true when the current results carry fused scores.
+	blended bool
 
 	// sessionIndex maps session_id → stable 1-based position in the full
 	// (unfiltered) conversation list, so search results can display their
@@ -157,15 +169,15 @@ type Model struct {
 	// sessionCountVal caches the indexed-session count shown in the header.
 	// Invalidated after Build; headerView is called twice per frame so caching
 	// avoids ~120 count queries/second.
-	sessionCountVal    int64
-	sessionCountValid  bool
+	sessionCountVal   int64
+	sessionCountValid bool
 	// maxScore is the highest retrieval score in the current results, used for
 	// the red→green score colormap.
 	maxScore float64
 }
 
 // New constructs the root model. src must be open; idx is opened by the caller.
-func New(src *crushdb.DB, idx *index.Index, dbPath string) Model {
+func New(src *crushdb.DB, idx *index.Index, dbPath string, ctx context.Context) Model {
 	ti := textinput.New()
 	ti.Prompt = ""
 	ti.Placeholder = "search conversations  (e.g. sidebar navigation, drizzle schema)…"
@@ -184,12 +196,16 @@ func New(src *crushdb.DB, idx *index.Index, dbPath string) Model {
 		input:     ti,
 		resultsVP: viewport.New(0, 0),
 		spinner:   newSpinner(),
+
+		ctx:           ctx,
+		loadingStatus: "checking models",
 	}
 }
 
-// Init starts the index build and the loading spinner.
+// Init starts model loading, which then starts the index build, and the
+// loading spinner.
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.spinner.tick(), startIndexBuild(m))
+	return tea.Batch(m.spinner.tick(), startCheckModels(m))
 }
 
 // moorTickMsg triggers a re-render of the detail pane so the embedded moor
@@ -205,10 +221,27 @@ func moorTick() tea.Cmd {
 
 // --- messages -------------------------------------------------------------
 
-type indexBuildMsg struct {
-	built  int
-	num    int64 // total indexed sessions after this build
+// modelsMissingMsg says how many model files are not in the cache yet.
+type modelsMissingMsg struct {
+	missing int
+	err     error
+}
+
+// modelsReadyMsg says that the model files are in the cache, or why not.
+type modelsReadyMsg struct {
+	err error
+}
+
+// modelsLoadedMsg carries the loaded models, or the error that stopped them.
+type modelsLoadedMsg struct {
+	models *models.Models
 	err    error
+}
+
+type indexBuildMsg struct {
+	built int
+	num   int64 // total indexed sessions after this build
+	err   error
 }
 
 // searchTriggerMsg carries the debounce sequence number; Update only runs the
@@ -223,6 +256,52 @@ type searchTriggerMsg struct{ seq uint64 }
 type moorDoneMsg struct {
 	id  string
 	err error
+}
+
+// startCheckModels looks for the model files in the cache. It touches no
+// network, so the loading screen only announces a download when there is one.
+func startCheckModels(m Model) tea.Cmd {
+	return func() tea.Msg {
+		missing, err := models.MissingModelFiles()
+		return modelsMissingMsg{missing: missing, err: err}
+	}
+}
+
+func startEnsureModels(m Model) tea.Cmd {
+	return func() tea.Msg {
+		_, err := models.EnsureModels(m.ctx)
+		return modelsReadyMsg{err: err}
+	}
+}
+
+func startLoadModels(m Model) tea.Cmd {
+	return func() tea.Msg {
+		dir, err := models.EnsureModels(m.ctx)
+		if err != nil {
+			return modelsLoadedMsg{err: err}
+		}
+		loaded, err := models.LoadModels(dir)
+		return modelsLoadedMsg{models: loaded, err: err}
+	}
+}
+
+// buildLabel is what the loading screen shows while the index is built.
+func (m Model) buildLabel() string {
+	label := "indexing " + m.path
+	if m.idx.NeedsEncoding() {
+		label += " (full rebuild, encoding chunks)"
+	}
+	return label
+}
+
+// giveUpModels keeps keyword-only search and shows the reason in the status
+// line. The reason is shortened because the line is narrow.
+func (m *Model) giveUpModels(err error) {
+	reason := strings.ReplaceAll(err.Error(), "\n", "; ")
+	if n := len([]rune(reason)); n > 60 {
+		reason = string([]rune(reason)[:60]) + "..."
+	}
+	m.semantic = "off (" + reason + ")"
 }
 
 func startIndexBuild(m Model) tea.Cmd {
@@ -265,6 +344,40 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.spinner.tick())
 		}
 		return m, tea.Batch(cmds...)
+
+	case modelsMissingMsg:
+		switch {
+		case msg.err != nil:
+			m.giveUpModels(msg.err)
+			m.loadingStatus = m.buildLabel()
+			return m, startIndexBuild(m)
+		case msg.missing > 0:
+			m.loadingStatus = "downloading models"
+			return m, startEnsureModels(m)
+		}
+		m.loadingStatus = "loading models"
+		return m, startLoadModels(m)
+
+	case modelsReadyMsg:
+		if msg.err != nil {
+			m.giveUpModels(msg.err)
+			m.loadingStatus = m.buildLabel()
+			return m, startIndexBuild(m)
+		}
+		m.loadingStatus = "loading models"
+		return m, startLoadModels(m)
+
+	case modelsLoadedMsg:
+		if msg.err != nil {
+			m.giveUpModels(msg.err)
+		} else if emb, err := index.NewEmbedder(msg.models.Dense, msg.models.Sparse); err != nil {
+			m.giveUpModels(err)
+		} else {
+			m.idx.SetEmbedder(emb)
+			m.semantic = "on"
+		}
+		m.loadingStatus = m.buildLabel()
+		return m, startIndexBuild(m)
 
 	case indexBuildMsg:
 		if msg.err != nil {
@@ -325,6 +438,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// ctrl+c quits even while models are being fetched or the index is
+	// being built; other keys are ignored during loading.
+	if k, ok := msg.(tea.KeyMsg); ok && k.String() == "ctrl+c" {
+		return m.quit()
+	}
 	if m.phase == phaseLoading {
 		return m, nil
 	}
@@ -698,7 +816,7 @@ func (m Model) openDetail(sessionID string) (tea.Model, tea.Cmd) {
 	// Size the PTY to the detail pane width (capped at 120) so crush wraps to
 	// what will actually be displayed — moor's WrapLongLines handles
 	// re-wrapping on resize.
-	cols := max(10, m.rightW - 2)
+	cols := max(10, m.rightW-2)
 	if cols > 120 {
 		cols = 120
 	}
@@ -971,7 +1089,7 @@ func (m *Model) runSearch() {
 	if q == "" {
 		res, err = m.idx.ListRecent(defaultListCap)
 	} else {
-		res, err = m.idx.Search(q, defaultListCap)
+		res, err = m.idx.SearchBlended(q, defaultListCap)
 	}
 	if err != nil {
 		m.err = err
@@ -997,10 +1115,17 @@ func (m *Model) runSearch() {
 		}
 	}
 
-	// Track the max score for the red→green colormap.
+	// Track the max score for the red→green colormap. A blended result set
+	// is colored by fused rank score, any other by keyword score as before.
+	m.blended = false
 	m.maxScore = 0
 	for _, r := range res {
-		if r.Score > m.maxScore {
+		if r.FusedScore > 0 {
+			m.blended = true
+			if r.FusedScore > m.maxScore {
+				m.maxScore = r.FusedScore
+			}
+		} else if !m.blended && r.Score > m.maxScore {
 			m.maxScore = r.Score
 		}
 	}
@@ -1074,16 +1199,28 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 	// raw number reads as "0.00"; the relative share is intuitive and stable
 	// regardless of tokenizer. We only show it in search mode (maxScore > 0);
 	// in browse mode (ListRecent/ListOldest) every score is 0 and we omit it.
+	// A blended result set shows the fused rank score in the same way.
+	score := r.Score
+	if r.FusedScore > 0 {
+		score = r.FusedScore
+	}
 	var scoreStr string
-	if maxScore > 0 && r.Score > 0 {
-		pct := r.Score / maxScore * 100
+	if maxScore > 0 && score > 0 {
+		pct := score / maxScore * 100
 		scoreStr = fmt.Sprintf("%d%%", int(pct+0.5))
+	}
+	// Only the semantic legs found this conversation when it has a fused
+	// score but no keyword score. Its title is marked so that it can be told
+	// from keyword hits.
+	marker, markerPlain := "", ""
+	if r.FusedScore > 0 && r.Score == 0 {
+		marker, markerPlain = styleDimmer.Render("~ "), "~ "
 	}
 
 	// When not truncating (no conversation selected), use the full title.
 	titleTrunc := title
 	if truncate {
-		titleTrunc = truncateText(title, width-len(rank)-len(scoreStr)-6)
+		titleTrunc = truncateText(title, width-len(rank)-len(scoreStr)-6-len(markerPlain))
 	}
 	// Compute the file-snippet path once; the plain (selected) and styled
 	// (non-selected) branches only differ in truncation width, so we reuse
@@ -1124,7 +1261,7 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 	}
 
 	// Score color: red→green based on relative score.
-	sc := scoreColor(r.Score, maxScore)
+	sc := scoreColor(score, maxScore)
 	scoreStyleDyn := lipgloss.NewStyle().Foreground(sc).Faint(true)
 
 	// Styled segments for non-selected items.
@@ -1132,7 +1269,7 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 	if selected {
 		titleStyled = styleTitleHi.Render(titleTrunc)
 	}
-	line1Styled := fmt.Sprintf("%s  %s", styleRank.Render(rank), titleStyled)
+	line1Styled := fmt.Sprintf("%s  %s%s", styleRank.Render(rank), marker, titleStyled)
 	if scoreStr != "" {
 		line1Styled += "  " + scoreStyleDyn.Render(scoreStr)
 	}
@@ -1154,7 +1291,7 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 
 	if selected {
 		lines := []string{
-			styleSel.Width(width).Render(rank + "  " + titleTrunc + padScore(scoreStr)),
+			styleSel.Width(width).Render(rank + "  " + markerPlain + titleTrunc + padScore(scoreStr)),
 			styleSel.Width(width).Render("  " + metaPlain),
 		}
 		if bodyPlain != "" {
@@ -1347,7 +1484,7 @@ func (m Model) loadingView() string {
 	}
 	return lipgloss.JoinVertical(lipgloss.Left,
 		top,
-		styleDim.Render("indexing "+m.path),
+		styleDim.Render(m.loadingStatus),
 		"",
 		m.spinner.view(),
 	)
@@ -1450,6 +1587,15 @@ func (m Model) headerView() string {
 		status = styleDimmer.Render("sorted by time")
 	} else {
 		status = lipgloss.NewStyle().Foreground(colCyan).Render("⌕ ") + styleCounter.Render(fmt.Sprintf("%d results", len(m.results)))
+	}
+	// The left pane is narrow when a conversation is open, so the reason is
+	// only shown in the full-width view.
+	if m.semantic != "" {
+		sem := m.semantic
+		if m.detailOpen {
+			sem = strings.SplitN(sem, " (", 2)[0]
+		}
+		status += styleDim.Render("  ·  semantic: ") + styleCounter.Render(sem)
 	}
 	return block + "\n" + count + "\n" + status
 }

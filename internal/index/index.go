@@ -19,6 +19,10 @@
 // IDF), so raw scores read as 0.00; the TUI therefore displays each result's
 // score as a percentage of the strongest hit in the result set, not the raw
 // bm25 number.
+//
+// When an embedder is set, Build also cuts each session's text into chunks
+// (chunk.go) and stores each chunk's dense vector in a vec0 table and its
+// sparse terms in a term table, so that queries can be answered by meaning.
 package index
 
 import (
@@ -32,8 +36,10 @@ import (
 	"sync"
 
 	"afterglow/internal/crushdb"
+	"afterglow/internal/models"
 
 	_ "modernc.org/sqlite"
+	_ "modernc.org/sqlite/vec"
 )
 
 // Column weights passed to bm25(). Order matches the conversations FTS5 schema
@@ -43,7 +49,11 @@ var bm25Weights = []float64{0.0, 2.0, 1.0, 4.0, 0.4}
 // schemaVersion is bumped whenever the index schema or tokenizer changes. On
 // mismatch with an existing index file the whole index is dropped and rebuilt
 // from scratch; there is no in-place migration.
-const schemaVersion = 3
+const schemaVersion = 4
+
+// embeddingDim is the width of the vectors stored in chunk_vectors. It is
+// fixed in the schema, so NewEmbedder rejects a dense model with another width.
+const embeddingDim = 256
 
 // schema is applied to a fresh index database.
 const schema = `
@@ -74,12 +84,29 @@ CREATE VIRTUAL TABLE IF NOT EXISTS conversations USING fts5(
 	read_files,
 	tokenize = 'porter trigram'
 );
+CREATE TABLE IF NOT EXISTS chunks (
+	rowid      INTEGER PRIMARY KEY,
+	session_id TEXT NOT NULL,
+	ordinal    INTEGER NOT NULL,
+	text       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chunks_by_session ON chunks(session_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunk_vectors USING vec0(
+	embedding float[256] distance_metric=cosine
+);
+CREATE TABLE IF NOT EXISTS chunk_terms (
+	term   INTEGER NOT NULL,
+	chunk  INTEGER NOT NULL,
+	weight REAL NOT NULL,
+	PRIMARY KEY(term, chunk)
+) WITHOUT ROWID;
 `
 
 // Index owns the sidecar index database.
 type Index struct {
-	path string
-	conn *sql.DB
+	path     string
+	conn     *sql.DB
+	embedder *Embedder // nil until SetEmbedder; keyword-only indexing when nil
 }
 
 // Open opens (creating if absent) the index database at path.
@@ -118,9 +145,9 @@ func migrateSchema(conn *sql.DB) error {
 	if stored.Valid && stored.String == fmt.Sprint(schemaVersion) {
 		return nil
 	}
-	// Order matters: drop the FTS virtual table and dependents before the
-	// plain tables. IF EXISTS keeps this a no-op on a fresh file.
-	for _, t := range []string{"conversations", "indexed_at", "sessions", "meta"} {
+	// Order matters: drop the virtual tables and the tables that reference
+	// chunk rowids first. IF EXISTS keeps this a no-op on a fresh file.
+	for _, t := range []string{"chunk_terms", "chunk_vectors", "chunks", "conversations", "indexed_at", "sessions", "meta"} {
 		if _, err := conn.Exec(`DROP TABLE IF EXISTS ` + t); err != nil {
 			return fmt.Errorf("drop %s: %w", t, err)
 		}
@@ -153,6 +180,20 @@ func (i *Index) LastIndexedAt() (int64, error) {
 	return v.Int64, nil
 }
 
+// embeddedFlagSet reports whether the last complete build ran with an
+// embedder. The flag is written when such a build commits; one that fails or
+// is cancelled leaves it as it was, so the next build starts over in full.
+// NeedsEncoding reports whether the next Build will index every session again
+// because this index has never completed a build with an embedder. It is
+// false without an embedder.
+func (i *Index) NeedsEncoding() bool { return i.embedder != nil && !i.embeddedFlagSet() }
+
+func (i *Index) embeddedFlagSet() bool {
+	var v sql.NullString
+	_ = i.conn.QueryRow(`SELECT value FROM meta WHERE key='embedded'`).Scan(&v)
+	return v.Valid && v.String == "1"
+}
+
 // Stats reports how many sessions are indexed.
 func (i *Index) Stats() (int64, error) {
 	var n int64
@@ -163,12 +204,17 @@ func (i *Index) Stats() (int64, error) {
 // collectedSession is the result of collectSession, produced by a worker and
 // consumed by the single-goroutine inserter inside Build's transaction.
 type collectedSession struct {
-	index       int // position in the sessions slice, for stable ordering
-	session     crushdb.Session
-	body        string
+	index   int // position in the sessions slice, for stable ordering
+	session crushdb.Session
+	body    string // the message texts joined with a newline, the FTS document
+	// texts, chunks, vectors and terms are only filled when an embedder is set.
+	texts        []string
+	chunks       []string
+	vectors      [][]float32
+	terms        [][]models.SparseTerm
 	writtenFiles string
-	readFiles   string
-	err         error
+	readFiles    string
+	err          error
 }
 
 // Build incrementally indexes sessions from src that changed since the last run.
@@ -181,6 +227,11 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 	since, err := i.LastIndexedAt()
 	if err != nil {
 		return 0, err
+	}
+	// An index built without models has no chunks. Index it again in full so
+	// they are added, now that models are available.
+	if i.embedder != nil && !i.embeddedFlagSet() {
+		since = 0
 	}
 	sessions, err := src.SessionsChangedSince(since)
 	if err != nil {
@@ -220,15 +271,19 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 				default:
 				}
 				s := sessions[j.index]
-				body, wf, rf, err := i.collectSession(src, s.ID)
-				ch <- collectedSession{
-					index:       j.index,
-					session:     s,
-					body:        body,
-					writtenFiles: wf,
-					readFiles:   rf,
-					err:         err,
+				c := collectedSession{index: j.index, session: s}
+				c.texts, c.writtenFiles, c.readFiles, c.err = i.collectSession(src, s.ID)
+				c.body = strings.Join(c.texts, "\n")
+				// Tokenizing is the slow part of embedding, so it runs here in the
+				// worker pool rather than in the serial inserter.
+				if c.err == nil && i.embedder != nil && len(c.texts) > 0 {
+					c.chunks = chunkSession(c.texts)
+					c.vectors, c.terms, c.err = i.embedder.Embed(c.chunks)
+					if c.err != nil {
+						c.err = fmt.Errorf("embed chunks: %w", c.err)
+					}
 				}
+				ch <- c
 			}
 		}()
 	}
@@ -278,6 +333,46 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 	}
 	defer updIndexedAt.Close()
 
+	// vec0 rejects INSERT OR REPLACE on an existing rowid, so old rows are
+	// always deleted before new ones are inserted.
+	delVectors, err := tx.Prepare(`DELETE FROM chunk_vectors WHERE rowid IN
+		(SELECT rowid FROM chunks WHERE session_id = ?)`)
+	if err != nil {
+		return 0, fmt.Errorf("prepare chunk vector delete: %w", err)
+	}
+	defer delVectors.Close()
+
+	delTerms, err := tx.Prepare(`DELETE FROM chunk_terms WHERE chunk IN
+		(SELECT rowid FROM chunks WHERE session_id = ?)`)
+	if err != nil {
+		return 0, fmt.Errorf("prepare chunk term delete: %w", err)
+	}
+	defer delTerms.Close()
+
+	delChunks, err := tx.Prepare(`DELETE FROM chunks WHERE session_id = ?`)
+	if err != nil {
+		return 0, fmt.Errorf("prepare chunk delete: %w", err)
+	}
+	defer delChunks.Close()
+
+	insChunks, err := tx.Prepare(`INSERT INTO chunks(session_id, ordinal, text) VALUES (?,?,?)`)
+	if err != nil {
+		return 0, fmt.Errorf("prepare chunk insert: %w", err)
+	}
+	defer insChunks.Close()
+
+	insVectors, err := tx.Prepare(`INSERT INTO chunk_vectors(rowid, embedding) VALUES (?,?)`)
+	if err != nil {
+		return 0, fmt.Errorf("prepare chunk vector insert: %w", err)
+	}
+	defer insVectors.Close()
+
+	insTerms, err := tx.Prepare(`INSERT INTO chunk_terms(term, chunk, weight) VALUES (?,?,?)`)
+	if err != nil {
+		return 0, fmt.Errorf("prepare chunk term insert: %w", err)
+	}
+	defer insTerms.Close()
+
 	// Collect results keyed by index so insertion is in the same stable order
 	// as the sessions slice (deterministic FTS row order, reproducible indexes).
 	results := make([]collectedSession, len(sessions))
@@ -302,6 +397,10 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 	}
 
 	for n, r := range results {
+		// Workers that stop on cancellation leave empty slots.
+		if r.session.ID == "" {
+			continue
+		}
 		s := r.session
 		if _, err := updSession.Exec(s.ID, s.Title, s.ParentSessionID, s.MessageCount,
 			s.PromptTokens, s.CompletionTokens, s.Cost, s.CreatedAt, s.UpdatedAt); err != nil {
@@ -313,6 +412,14 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 		if _, err := insFTS.Exec(s.ID, s.Title, r.body, r.writtenFiles, r.readFiles); err != nil {
 			return n, fmt.Errorf("insert fts %s: %w", s.ID, err)
 		}
+		// The deletes are run even without an embedder, so chunks left by an
+		// earlier build with one do not outlive the text they were made from.
+		if err := deleteSessionChunks(delVectors, delTerms, delChunks, s.ID); err != nil {
+			return n, err
+		}
+		if err := insertSessionChunks(insChunks, insVectors, insTerms, s.ID, r); err != nil {
+			return n, err
+		}
 		if _, err := updIndexedAt.Exec(s.ID, s.UpdatedAt); err != nil {
 			return n, fmt.Errorf("update indexed_at %s: %w", s.ID, err)
 		}
@@ -320,34 +427,83 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 
 	if _, err := tx.Exec(`INSERT INTO meta(key,value) VALUES('last_indexed_at',?)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, fmt.Sprint(newMax)); err != nil {
-		return len(sessions), fmt.Errorf("update last_indexed_at: %w", err)
+		return processed, fmt.Errorf("update last_indexed_at: %w", err)
+	}
+
+	if i.embedder != nil {
+		if _, err := tx.Exec(`INSERT INTO meta(key,value) VALUES('embedded','1')
+			ON CONFLICT(key) DO UPDATE SET value=excluded.value`); err != nil {
+			return processed, fmt.Errorf("set embedded flag: %w", err)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return len(sessions), fmt.Errorf("commit: %w", err)
+		return processed, fmt.Errorf("commit: %w", err)
 	}
-	return len(sessions), nil
+	return processed, nil
 }
 
-// collectSession assembles the FTS document for a session: the concatenated
-// searchable text body, newline-joined written file paths, and read file paths.
+// deleteSessionChunks removes a session's chunks, their vectors and their terms.
+func deleteSessionChunks(delVectors, delTerms, delChunks *sql.Stmt, sessionID string) error {
+	if _, err := delVectors.Exec(sessionID); err != nil {
+		return fmt.Errorf("delete chunk vectors %s: %w", sessionID, err)
+	}
+	if _, err := delTerms.Exec(sessionID); err != nil {
+		return fmt.Errorf("delete chunk terms %s: %w", sessionID, err)
+	}
+	if _, err := delChunks.Exec(sessionID); err != nil {
+		return fmt.Errorf("delete chunks %s: %w", sessionID, err)
+	}
+	return nil
+}
+
+// insertSessionChunks stores a session's chunks and their embeddings. Each
+// chunk's rowid is the key of its vector and terms.
+func insertSessionChunks(insChunks, insVectors, insTerms *sql.Stmt, sessionID string, r collectedSession) error {
+	for n, text := range r.chunks {
+		res, err := insChunks.Exec(sessionID, n, text)
+		if err != nil {
+			return fmt.Errorf("insert chunk %d of %s: %w", n, sessionID, err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return fmt.Errorf("chunk id %d of %s: %w", n, sessionID, err)
+		}
+		if n < len(r.vectors) {
+			if _, err := insVectors.Exec(id, vectorBlob(r.vectors[n])); err != nil {
+				return fmt.Errorf("insert chunk vector %d of %s: %w", n, sessionID, err)
+			}
+		}
+		if n >= len(r.terms) {
+			continue
+		}
+		for _, t := range r.terms[n] {
+			if _, err := insTerms.Exec(t.Term, id, t.Weight); err != nil {
+				return fmt.Errorf("insert chunk term %d of %s: %w", n, sessionID, err)
+			}
+		}
+	}
+	return nil
+}
+
+// collectSession assembles the FTS document for a session: the searchable
+// text of each message, newline-joined written file paths, and read file paths.
 // Written paths come from both the authoritative files table and tool-call
 // touches; read paths come from read_files plus binary attachments and view
 // tool calls.
-func (i *Index) collectSession(src *crushdb.DB, sessionID string) (body, writtenFiles, readFiles string, err error) {
+func (i *Index) collectSession(src *crushdb.DB, sessionID string) (texts []string, writtenFiles, readFiles string, err error) {
 	messages, err := src.Messages(sessionID)
 	if err != nil {
-		return "", "", "", err
+		return nil, "", "", err
 	}
 
-	var b strings.Builder
 	writeSet := map[string]struct{}{}
 	readSet := map[string]struct{}{}
 
 	// Prefer the files table (authoritative) for written paths.
 	wp, err := src.WrittenFilePaths(sessionID)
 	if err != nil {
-		return "", "", "", err
+		return nil, "", "", err
 	}
 	for _, p := range wp {
 		writeSet[normalizePath(p)] = struct{}{}
@@ -355,7 +511,7 @@ func (i *Index) collectSession(src *crushdb.DB, sessionID string) (body, written
 	// And read_files for read paths.
 	rp, err := src.ReadFilePaths(sessionID)
 	if err != nil {
-		return "", "", "", err
+		return nil, "", "", err
 	}
 	for _, p := range rp {
 		readSet[normalizePath(p)] = struct{}{}
@@ -364,10 +520,7 @@ func (i *Index) collectSession(src *crushdb.DB, sessionID string) (body, written
 	for _, m := range messages {
 		txt, touches := crushdb.PartsExtract(m.Parts)
 		if txt != "" {
-			if b.Len() > 0 {
-				b.WriteString("\n")
-			}
-			b.WriteString(txt)
+			texts = append(texts, txt)
 		}
 		for _, t := range touches {
 			np := normalizePath(t.Path)
@@ -389,8 +542,7 @@ func (i *Index) collectSession(src *crushdb.DB, sessionID string) (body, written
 
 	writtenFiles = joinSorted(writeSet)
 	readFiles = joinSorted(readSet)
-	body = b.String()
-	return body, writtenFiles, readFiles, nil
+	return texts, writtenFiles, readFiles, nil
 }
 
 // normalizePath trims surrounding whitespace and a leading file:// scheme. The
@@ -415,4 +567,3 @@ func joinSorted(set map[string]struct{}) string {
 	sort.Strings(paths)
 	return strings.Join(paths, "\n")
 }
-
