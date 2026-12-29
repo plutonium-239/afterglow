@@ -106,8 +106,11 @@ type Model struct {
 	dataDir string
 
 	// buildCancel cancels an in-flight index Build. Called on quit so the Build
-	// goroutine doesn't outlive the program.
+	// goroutine stops, saves what it collected and reports back.
 	buildCancel context.CancelFunc
+	// quitting is set when the user asked to leave while the index build is
+	// still running. The program ends when the build reports back.
+	quitting bool
 
 	// loading
 	spinner spinner
@@ -244,6 +247,18 @@ type indexBuildMsg struct {
 	err   error
 }
 
+// quitGrace is how long after quit a running index build has to stop and save
+// what it collected. After that the program ends anyway.
+const quitGrace = 5 * time.Second
+
+// quitTimeoutMsg is delivered when quitGrace has passed since quit asked the
+// index build to stop.
+type quitTimeoutMsg struct{}
+
+func quitTimer() tea.Cmd {
+	return tea.Tick(quitGrace, func(time.Time) tea.Msg { return quitTimeoutMsg{} })
+}
+
 // searchTriggerMsg carries the debounce sequence number; Update only runs the
 // search if it matches the latest scheduled sequence (so fast typing keeps
 // rescheduling instead of firing multiple searches).
@@ -304,15 +319,20 @@ func (m *Model) giveUpModels(err error) {
 	m.semantic = "off (" + reason + ")"
 }
 
-func startIndexBuild(m Model) tea.Cmd {
-	ctx, cancel := context.WithCancel(context.Background())
+// startIndexBuild starts the index build in the background. The build stops
+// when quit cancels it, and reports through indexBuildMsg either way.
+func startIndexBuild(m Model) (tea.Model, tea.Cmd) {
+	ctx, cancel := context.WithCancel(m.ctx)
 	m.buildCancel = cancel
-	return func() tea.Msg {
+	return m, func() tea.Msg {
 		built, err := m.idx.Build(ctx, m.src)
 		if err != nil {
 			return indexBuildMsg{built: built, err: err}
 		}
-		num, _ := m.idx.Stats()
+		num, err := m.idx.Stats()
+		if err != nil {
+			return indexBuildMsg{built: built, err: err}
+		}
 		return indexBuildMsg{built: built, num: num}
 	}
 }
@@ -350,7 +370,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case msg.err != nil:
 			m.giveUpModels(msg.err)
 			m.loadingStatus = m.buildLabel()
-			return m, startIndexBuild(m)
+			return startIndexBuild(m)
 		case msg.missing > 0:
 			m.loadingStatus = "downloading models"
 			return m, startEnsureModels(m)
@@ -362,7 +382,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.giveUpModels(msg.err)
 			m.loadingStatus = m.buildLabel()
-			return m, startIndexBuild(m)
+			return startIndexBuild(m)
 		}
 		m.loadingStatus = "loading models"
 		return m, startLoadModels(m)
@@ -377,9 +397,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.semantic = "on"
 		}
 		m.loadingStatus = m.buildLabel()
-		return m, startIndexBuild(m)
+		return startIndexBuild(m)
 
 	case indexBuildMsg:
+		m.buildCancel = nil
+		if m.quitting {
+			// The build has stopped and saved what it collected.
+			return m, tea.Quit
+		}
 		if msg.err != nil {
 			m.err = msg.err
 		}
@@ -394,6 +419,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.runSearch() // initial browse list (empty query → recent)
 		m.rebuildResultsView()
+		return m, nil
+
+	case quitTimeoutMsg:
+		// The build did not stop in time; end the program anyway.
+		if m.quitting {
+			return m, tea.Quit
+		}
 		return m, nil
 
 	case searchTriggerMsg:
@@ -523,7 +555,15 @@ func (m Model) updateBrowse(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// Search pane navigation.
 	if isKey && m.focus == focusSearch {
 		switch kmsg.String() {
-		case "/", "ctrl+f":
+		case "/":
+			// While typing, the slash belongs to the query, so it goes to the
+			// input instead of focusing it.
+			if m.input.Focused() {
+				break
+			}
+			m.input.Focus()
+			return m, nil
+		case "ctrl+f":
 			m.input.Focus()
 			return m, nil
 		case "ctrl+j", "down":
@@ -597,7 +637,12 @@ func (m Model) handleEsc() Model {
 
 func (m Model) quit() (tea.Model, tea.Cmd) {
 	if m.buildCancel != nil {
+		// The build keeps what it collected and sends indexBuildMsg, which ends
+		// the program. The timer ends it anyway if the build does not answer.
 		m.buildCancel()
+		m.quitting = true
+		m.loadingStatus = "stopping the index build"
+		return m, quitTimer()
 	}
 	if m.detailCancel != nil {
 		m.detailCancel()
@@ -622,14 +667,22 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonWheelUp:
 		if onRight && m.detailOpen && m.detailScreen != nil {
-			m.detailScreen.Events() <- twin.EventMouse{Buttons: twin.MouseWheelUp}
+			// Dropped, not blocked on: moor may have quit and nobody may be
+			// reading the events any more.
+			select {
+			case m.detailScreen.Events() <- twin.EventMouse{Buttons: twin.MouseWheelUp}:
+			default:
+			}
 		} else {
 			m.resultsVP.LineUp(3)
 		}
 		return m, nil
 	case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonWheelDown:
 		if onRight && m.detailOpen && m.detailScreen != nil {
-			m.detailScreen.Events() <- twin.EventMouse{Buttons: twin.MouseWheelDown}
+			select {
+			case m.detailScreen.Events() <- twin.EventMouse{Buttons: twin.MouseWheelDown}:
+			default:
+			}
 		} else {
 			m.resultsVP.LineDown(3)
 		}
@@ -1038,9 +1091,6 @@ func (m *Model) rebuildResultsView() {
 		}
 		b.WriteString("\n")
 	}
-	if len(m.results) == 0 {
-		m.itemStride = 0
-	}
 	m.resultsVP.SetContent(b.String())
 	if m.needScroll {
 		m.scrollToSelection()
@@ -1087,7 +1137,7 @@ func (m *Model) runSearch() {
 		err error
 	)
 	if q == "" {
-		res, err = m.idx.ListRecent(defaultListCap)
+		res, err = m.idx.ListSessions(false, defaultListCap)
 	} else {
 		res, err = m.idx.SearchBlended(q, defaultListCap)
 	}
@@ -1103,7 +1153,7 @@ func (m *Model) runSearch() {
 	// so new conversations get appended at the end without renumbering. The
 	// map is cached across searches and only rebuilt when Build adds sessions.
 	if !m.sessionIndexValid {
-		all, err := m.idx.ListOldest(100000)
+		all, err := m.idx.ListSessions(true, defaultListCap)
 		if err != nil {
 			m.err = err
 		} else {
@@ -1198,7 +1248,7 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 	// result set. Absolute bm25 values are tiny and tokenizer-dependent, so a
 	// raw number reads as "0.00"; the relative share is intuitive and stable
 	// regardless of tokenizer. We only show it in search mode (maxScore > 0);
-	// in browse mode (ListRecent/ListOldest) every score is 0 and we omit it.
+	// in browse mode (the list without a query) every score is 0 and we omit it.
 	// A blended result set shows the fused rank score in the same way.
 	score := r.Score
 	if r.FusedScore > 0 {
@@ -1242,7 +1292,15 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 		}
 		fileSnip = "  ·  " + fileSnipIcon + fs
 	}
+	// A conversation that crush deleted says so in the line under its title.
+	deleted, deletedPlain := "", ""
+	if r.Deleted {
+		deleted, deletedPlain = styleDimmer.Render("deleted"), "deleted"
+	}
 	metaPlain := index.FormatTime(r.UpdatedAt) + "  ·  " + fmt.Sprintf("%d msgs", r.MessageCount) + fileSnip
+	if deletedPlain != "" {
+		metaPlain += "  ·  " + deletedPlain
+	}
 	bodyPlain := cleanSnippet(r.BodySnippet)
 	if bodyPlain == "" {
 		bodyPlain = cleanSnippet(r.TitleSnippet)
@@ -1286,6 +1344,10 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 			fs = truncateText(fs, width-18)
 		}
 		metaB.WriteString(styleTreePath.Render(fs))
+	}
+	if deletedPlain != "" {
+		metaB.WriteString(styleDim.Render("  · "))
+		metaB.WriteString(deleted)
 	}
 	line2Styled := "  " + metaB.String()
 
@@ -1409,9 +1471,9 @@ func relativePaths(s string) string {
 // --- conversation (detail) rendering -------------------------------------
 
 // The conversation view is delegated to crush (`crush session show <id>`); see
-// openDetail / fetchSessionShow / renderDetailContent above. Nothing here is
-// hand-rolled — by design, so the view stays in sync with crush's own
-// formatting and we don't reimplement rendering.
+// openDetail and startDetailStream. Nothing here is hand-rolled — by
+// design, so the view stays in sync with crush's own formatting and we don't
+// reimplement rendering.
 
 // teaKeyToTwinEvent translates a bubbletea KeyMsg into a twin.Event for the
 // embedded moor pager. Returns nil for keys we don't know how to translate
@@ -1604,27 +1666,47 @@ func (m Model) footer() string {
 	if m.status != "" {
 		return styleHint.Render(m.status)
 	}
-	if m.focus == focusDetail && m.detailOpen {
+	// The hints name the keys that work where the focus is, in the same three
+	// cases updateBrowse tells apart.
+	var parts []string
+	switch {
+	case m.focus == focusDetail && m.detailOpen:
 		// moor shows its own help (search, filter, scroll); we only show
 		// afterglow-specific shortcuts that moor doesn't know about.
-		parts := []string{
+		parts = []string{
+			keyHint("ctrl+c", "quit"),
+			keyHint("q", "close conversation"),
 			keyHint("ctrl+y", "copy id"),
 			keyHint("ctrl+o", "open in crush"),
-			keyHint("tab", "focus search pane"),
-			keyHint("q", "quit"),
+			keyHint("tab", "search box"),
 		}
-		return styleHint.Render(strings.Join(parts, "  "))
-	}
-	parts := []string{
-		keyHint("/", "search"),
-		keyHint("↑↓", "navigate"),
-		keyHint("enter", "open"),
-		keyHint("ctrl+↑↓", "scroll"),
-		keyHint("y", "copy id"),
-		keyHint("ctrl+o", "open in crush"),
-		keyHint("tab", "focus detail pane"),
-		keyHint("backspace", "close detail"),
-		keyHint("q", "quit"),
+	case m.input.Focused():
+		parts = []string{
+			keyHint("type", "search"),
+			keyHint("enter", "open"),
+			keyHint("↑↓", "move"),
+			keyHint("esc", "leave search box"),
+		}
+		if m.detailOpen {
+			parts = append(parts, keyHint("tab", "conversation"))
+		}
+		parts = append(parts, keyHint("ctrl+c", "quit"))
+	default:
+		parts = []string{
+			keyHint("/", "search"),
+			keyHint("↑↓", "move"),
+			keyHint("enter", "open"),
+			keyHint("y", "copy id"),
+			keyHint("ctrl+o", "open in crush"),
+		}
+		if m.detailOpen {
+			parts = append(parts,
+				keyHint("tab", "conversation"),
+				keyHint("backspace", "close conversation"))
+		} else {
+			parts = append(parts, keyHint("backspace", "search box"))
+		}
+		parts = append(parts, keyHint("q", "quit"))
 	}
 	return styleHint.Render(strings.Join(parts, "  "))
 }

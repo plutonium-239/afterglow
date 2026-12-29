@@ -1,9 +1,9 @@
 // Command afterglow is a TUI for searching conversations stored in a
 // charmbracelet/crush database.
 //
-// Usage:
+//	Usage:
 //
-//	afterglow [path/to/crush.db]
+//	afterglow [--show-deleted] [path/to/crush.db]
 //
 // If no path is given it defaults to .crush/crush.db (relative to the current
 // directory). A sidecar full-text index is written next to the source database
@@ -27,10 +27,7 @@ import (
 )
 
 func main() {
-	dbPath := ".crush/crush.db"
-	if len(os.Args) > 1 {
-		dbPath = os.Args[1]
-	}
+	dbPath, showDeleted := parseArgs(os.Args[1:])
 	abs, err := filepath.Abs(dbPath)
 	if err != nil {
 		abs = dbPath
@@ -51,6 +48,7 @@ func main() {
 		fail("open index: %v", err)
 	}
 	defer idx.Close()
+	idx.SetShowDeleted(showDeleted)
 
 	// The TUI loads the model files for semantic search while its loading
 	// screen is up, and searches by keywords alone if they cannot be loaded.
@@ -66,6 +64,30 @@ func main() {
 	if _, err := p.Run(); err != nil && !errors.Is(err, tea.ErrProgramKilled) {
 		fail("run: %v", err)
 	}
+}
+
+// defaultDBPath is the crush database that is searched when no path is given.
+const defaultDBPath = ".crush/crush.db"
+
+// parseArgs returns the path of the crush database and whether sessions that
+// crush deleted are shown. The order of the arguments does not matter.
+func parseArgs(args []string) (dbPath string, showDeleted bool) {
+	dbPath = defaultDBPath
+	for _, arg := range args {
+		switch arg {
+		case "--show-deleted":
+			showDeleted = true
+		case "-h", "--help":
+			fmt.Fprintln(os.Stderr, "usage: afterglow [--show-deleted] [path/to/crush.db]")
+			os.Exit(0)
+		default:
+			if strings.HasPrefix(arg, "-") {
+				fail("unknown flag %q; usage: afterglow [--show-deleted] [path/to/crush.db]", arg)
+			}
+			dbPath = arg
+		}
+	}
+	return dbPath, showDeleted
 }
 
 // indexPathFor derives a sidecar index path from the source db path so the two

@@ -9,13 +9,10 @@ import (
 type PartType string
 
 const (
-	PartText       PartType = "text"
-	PartReasoning  PartType = "reasoning"
-	PartToolCall   PartType = "tool_call"
-	PartToolResult PartType = "tool_result"
-	PartBinary     PartType = "binary"
-	PartShell      PartType = "shell_command"
-	PartFinish     PartType = "finish"
+	PartText      PartType = "text"
+	PartReasoning PartType = "reasoning"
+	PartToolCall  PartType = "tool_call"
+	PartBinary    PartType = "binary"
 )
 
 // FileTouch describes a file path encountered while walking message parts,
@@ -92,9 +89,10 @@ func isWriteTool(name string) bool {
 	return ok
 }
 
-// pathFromToolCall parses a tool call's input blob and returns the referenced
-// file_path if present. Inputs are JSON objects but some are prefixed with a
-// leading space; tolerate that.
+// pathFromToolCall parses a tool call's input blob and returns the file path it
+// names. Tools store the path under file_path or, for ls, glob and grep, path.
+// Inputs are JSON objects but some are prefixed with a leading space; tolerate
+// that.
 func pathFromToolCall(name, input string) string {
 	input = strings.TrimSpace(input)
 	if input == "" {
@@ -104,11 +102,7 @@ func pathFromToolCall(name, input string) string {
 	if err := json.Unmarshal([]byte(input), &obj); err != nil {
 		return ""
 	}
-	if p, ok := obj["file_path"].(string); ok && p != "" {
-		return p
-	}
-	// multiedit/replace_symbol may key on different fields; fall back.
-	for _, k := range []string{"path", "old_string_path", "new_path"} {
+	for _, k := range []string{"file_path", "path"} {
 		if p, ok := obj[k].(string); ok && p != "" {
 			return p
 		}

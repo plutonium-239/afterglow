@@ -49,19 +49,21 @@ var bm25Weights = []float64{0.0, 2.0, 1.0, 4.0, 0.4}
 // schemaVersion is bumped whenever the index schema or tokenizer changes. On
 // mismatch with an existing index file the whole index is dropped and rebuilt
 // from scratch; there is no in-place migration.
-const schemaVersion = 4
+const schemaVersion = 5
 
 // embeddingDim is the width of the vectors stored in chunk_vectors. It is
 // fixed in the schema, so NewEmbedder rejects a dense model with another width.
 const embeddingDim = 256
 
-// schema is applied to a fresh index database.
+// schema is applied to a fresh index database. A session stays in the index
+// after crush deletes it, marked in deleted, so that the numbers of the other
+// conversations do not change.
 const schema = `
 CREATE TABLE IF NOT EXISTS meta (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS sessions (
+CREATE TABLE sessions (
 	id                 TEXT PRIMARY KEY,
 	title              TEXT NOT NULL,
 	parent_session_id  TEXT NOT NULL DEFAULT '',
@@ -70,11 +72,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 	completion_tokens  INTEGER NOT NULL DEFAULT 0,
 	cost               REAL NOT NULL DEFAULT 0.0,
 	created_at         INTEGER NOT NULL,
-	updated_at         INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS indexed_at (
-	session_id  TEXT PRIMARY KEY,
-	indexed_at  INTEGER NOT NULL
+	updated_at         INTEGER NOT NULL,
+	deleted            INTEGER NOT NULL DEFAULT 0
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS conversations USING fts5(
 	session_id     UNINDEXED,
@@ -104,9 +103,11 @@ CREATE TABLE IF NOT EXISTS chunk_terms (
 
 // Index owns the sidecar index database.
 type Index struct {
-	path     string
 	conn     *sql.DB
 	embedder *Embedder // nil until SetEmbedder; keyword-only indexing when nil
+	// showDeleted keeps sessions that crush deleted in the list and the
+	// searches. See SetShowDeleted.
+	showDeleted bool
 }
 
 // Open opens (creating if absent) the index database at path.
@@ -132,7 +133,7 @@ func Open(path string) (*Index, error) {
 		conn.Close()
 		return nil, fmt.Errorf("set schema_version: %w", err)
 	}
-	idx := &Index{path: path, conn: conn}
+	idx := &Index{conn: conn}
 	return idx, nil
 }
 
@@ -146,7 +147,8 @@ func migrateSchema(conn *sql.DB) error {
 		return nil
 	}
 	// Order matters: drop the virtual tables and the tables that reference
-	// chunk rowids first. IF EXISTS keeps this a no-op on a fresh file.
+	// chunk rowids first. IF EXISTS keeps this a no-op on a fresh file, and it
+	// covers indexed_at, which indexes older than version 5 have.
 	for _, t := range []string{"chunk_terms", "chunk_vectors", "chunks", "conversations", "indexed_at", "sessions", "meta"} {
 		if _, err := conn.Exec(`DROP TABLE IF EXISTS ` + t); err != nil {
 			return fmt.Errorf("drop %s: %w", t, err)
@@ -163,8 +165,19 @@ func (i *Index) Close() error {
 	return i.conn.Close()
 }
 
-// Path returns the index file path.
-func (i *Index) Path() string { return i.path }
+// embeddedFlagSet reports whether the last complete build ran with an
+// embedder. The flag is written when such a build commits; one that fails or
+// is cancelled leaves it as it was.
+func (i *Index) embeddedFlagSet() bool {
+	var v sql.NullString
+	_ = i.conn.QueryRow(`SELECT value FROM meta WHERE key='embedded'`).Scan(&v)
+	return v.Valid && v.String == "1"
+}
+
+// NeedsEncoding reports whether the next Build will index every session again
+// because this index has never completed a build with an embedder. It is
+// false without an embedder.
+func (i *Index) NeedsEncoding() bool { return i.embedder != nil && !i.embeddedFlagSet() }
 
 // LastIndexedAt returns the highest updated_at seen by the indexer, or 0 if no
 // session has been indexed yet.
@@ -180,31 +193,26 @@ func (i *Index) LastIndexedAt() (int64, error) {
 	return v.Int64, nil
 }
 
-// embeddedFlagSet reports whether the last complete build ran with an
-// embedder. The flag is written when such a build commits; one that fails or
-// is cancelled leaves it as it was, so the next build starts over in full.
-// NeedsEncoding reports whether the next Build will index every session again
-// because this index has never completed a build with an embedder. It is
-// false without an embedder.
-func (i *Index) NeedsEncoding() bool { return i.embedder != nil && !i.embeddedFlagSet() }
+// SetShowDeleted decides whether sessions that crush deleted take part in the
+// list, the searches and the conversation count. They are left out until this
+// is called with true. Call it while no query is running.
+func (i *Index) SetShowDeleted(show bool) { i.showDeleted = show }
 
-func (i *Index) embeddedFlagSet() bool {
-	var v sql.NullString
-	_ = i.conn.QueryRow(`SELECT value FROM meta WHERE key='embedded'`).Scan(&v)
-	return v.Valid && v.String == "1"
-}
-
-// Stats reports how many sessions are indexed.
+// Stats reports how many sessions the list can show.
 func (i *Index) Stats() (int64, error) {
+	q := `SELECT count(*) FROM sessions`
+	if !i.showDeleted {
+		q += ` WHERE deleted = 0`
+	}
 	var n int64
-	err := i.conn.QueryRow(`SELECT count(*) FROM indexed_at`).Scan(&n)
+	err := i.conn.QueryRow(q).Scan(&n)
 	return n, err
 }
 
 // collectedSession is the result of collectSession, produced by a worker and
 // consumed by the single-goroutine inserter inside Build's transaction.
 type collectedSession struct {
-	index   int // position in the sessions slice, for stable ordering
+	at      int // position in the sessions slice
 	session crushdb.Session
 	body    string // the message texts joined with a newline, the FTS document
 	// texts, chunks, vectors and terms are only filled when an embedder is set.
@@ -218,11 +226,15 @@ type collectedSession struct {
 }
 
 // Build incrementally indexes sessions from src that changed since the last run.
+// A session that crush deleted stays in the index, marked as deleted, and one
+// that crush renamed is indexed again under its new title.
+//
 // ctx cancels the build mid-flight; workers check ctx.Done() between sessions.
-// Collection (JSON parsing + source DB reads) is parallelized across a worker
-// pool; insertion into the FTS index is serialized in a single transaction
-// (SQLite writes are serial regardless). Workers feed results through a bounded
-// channel so memory is capped even for large rebuilds.
+// What was collected before that is kept, and the next build starts from the
+// last second that was reached. Collection (JSON parsing + source DB reads) is
+// parallelized across a worker pool; insertion into the FTS index is serialized
+// in a single transaction (SQLite writes are serial regardless), in the order
+// the workers finish the sessions.
 func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 	since, err := i.LastIndexedAt()
 	if err != nil {
@@ -237,12 +249,34 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if len(sessions) == 0 {
+	titles, err := src.SessionTitles()
+	if err != nil {
+		return 0, err
+	}
+	gone, reindex, err := i.goneOrChanged(titles, sessions)
+	if err != nil {
+		return 0, err
+	}
+	if len(reindex) > 0 {
+		// A renamed or returned session does not count as changed, because
+		// crush leaves updated_at alone when it renames.
+		back, err := src.SessionsWithIDs(reindex)
+		if err != nil {
+			return 0, err
+		}
+		sessions = append(sessions, back...)
+	}
+	if len(sessions) == 0 && len(gone) == 0 {
 		return 0, nil
 	}
 
-	// Bounded channel: workers block when the inserter falls behind, capping
-	// memory at cap × max-tuple-size (a large body string can be ~1MB).
+	// Workers stop on this context. It is also cancelled when the build fails,
+	// so the workers do not keep collecting sessions nobody will store.
+	work, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Bounded channel: workers block when the inserter falls behind, so the
+	// bodies of finished sessions do not pile up.
 	numWorkers := runtime.NumCPU()
 	if numWorkers < 1 {
 		numWorkers = 1
@@ -253,10 +287,9 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 	ch := make(chan collectedSession, numWorkers*2)
 
 	// Worker pool: each worker pulls session indices and collects them.
-	type job struct{ index int }
-	jobs := make(chan job, len(sessions))
-	for j := 0; j < len(sessions); j++ {
-		jobs <- job{index: j}
+	jobs := make(chan int, len(sessions))
+	for j := range sessions {
+		jobs <- j
 	}
 	close(jobs)
 	var wg sync.WaitGroup
@@ -266,12 +299,12 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 			defer wg.Done()
 			for j := range jobs {
 				select {
-				case <-ctx.Done():
+				case <-work.Done():
 					return
 				default:
 				}
-				s := sessions[j.index]
-				c := collectedSession{index: j.index, session: s}
+				s := sessions[j]
+				c := collectedSession{at: j, session: s}
 				c.texts, c.writtenFiles, c.readFiles, c.err = i.collectSession(src, s.ID)
 				c.body = strings.Join(c.texts, "\n")
 				// Tokenizing is the slow part of embedding, so it runs here in the
@@ -300,14 +333,25 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 	}
 	defer tx.Rollback()
 
+	// fail stops the workers and takes what they still send, so they exit
+	// before the transaction rolls back.
+	processed := 0
+	fail := func(err error) (int, error) {
+		cancel()
+		for range ch {
+		}
+		return processed, err
+	}
+
 	updSession, err := tx.Prepare(`INSERT INTO sessions
-		(id,title,parent_session_id,message_count,prompt_tokens,completion_tokens,cost,created_at,updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?)
+		(id,title,parent_session_id,message_count,prompt_tokens,completion_tokens,cost,created_at,updated_at,deleted)
+		VALUES (?,?,?,?,?,?,?,?,?,0)
 		ON CONFLICT(id) DO UPDATE SET
 			title=excluded.title, parent_session_id=excluded.parent_session_id,
 			message_count=excluded.message_count, prompt_tokens=excluded.prompt_tokens,
 			completion_tokens=excluded.completion_tokens, cost=excluded.cost,
-			created_at=excluded.created_at, updated_at=excluded.updated_at`)
+			created_at=excluded.created_at, updated_at=excluded.updated_at,
+			deleted=0`)
 	if err != nil {
 		return 0, fmt.Errorf("prepare session upsert: %w", err)
 	}
@@ -326,12 +370,11 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 	}
 	defer insFTS.Close()
 
-	updIndexedAt, err := tx.Prepare(`INSERT INTO indexed_at(session_id,indexed_at) VALUES (?,?)
-		ON CONFLICT(session_id) DO UPDATE SET indexed_at=excluded.indexed_at`)
+	markGone, err := tx.Prepare(`UPDATE sessions SET deleted = 1 WHERE id = ?`)
 	if err != nil {
-		return 0, fmt.Errorf("prepare indexed_at: %w", err)
+		return 0, fmt.Errorf("prepare deleted mark: %w", err)
 	}
-	defer updIndexedAt.Close()
+	defer markGone.Close()
 
 	// vec0 rejects INSERT OR REPLACE on an existing rowid, so old rows are
 	// always deleted before new ones are inserted.
@@ -373,58 +416,57 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 	}
 	defer insTerms.Close()
 
-	// Collect results keyed by index so insertion is in the same stable order
-	// as the sessions slice (deterministic FTS row order, reproducible indexes).
-	results := make([]collectedSession, len(sessions))
 	newMax := since
-	processed := 0
+	stored := make([]bool, len(sessions))
 	for r := range ch {
 		if r.err != nil {
-			// Drain remaining results so workers can exit (their jobs channel
-			// is already exhausted and close(ch) is pending from the closer
-			// goroutine). The transaction is rolled back via defer.
-			go func() {
-				for range ch {
-				}
-			}()
-			return r.index, fmt.Errorf("collect %s: %w", r.session.ID, r.err)
-		}
-		if r.session.UpdatedAt > newMax {
-			newMax = r.session.UpdatedAt
-		}
-		results[r.index] = r
-		processed++
-	}
-
-	for n, r := range results {
-		// Workers that stop on cancellation leave empty slots.
-		if r.session.ID == "" {
-			continue
+			return fail(fmt.Errorf("collect %s: %w", r.session.ID, r.err))
 		}
 		s := r.session
+		if s.UpdatedAt > newMax {
+			newMax = s.UpdatedAt
+		}
 		if _, err := updSession.Exec(s.ID, s.Title, s.ParentSessionID, s.MessageCount,
 			s.PromptTokens, s.CompletionTokens, s.Cost, s.CreatedAt, s.UpdatedAt); err != nil {
-			return n, fmt.Errorf("upsert session %s: %w", s.ID, err)
+			return fail(fmt.Errorf("upsert session %s: %w", s.ID, err))
 		}
 		if _, err := delFTS.Exec(s.ID); err != nil {
-			return n, fmt.Errorf("delete fts %s: %w", s.ID, err)
+			return fail(fmt.Errorf("delete fts %s: %w", s.ID, err))
 		}
 		if _, err := insFTS.Exec(s.ID, s.Title, r.body, r.writtenFiles, r.readFiles); err != nil {
-			return n, fmt.Errorf("insert fts %s: %w", s.ID, err)
+			return fail(fmt.Errorf("insert fts %s: %w", s.ID, err))
 		}
 		// The deletes are run even without an embedder, so chunks left by an
 		// earlier build with one do not outlive the text they were made from.
 		if err := deleteSessionChunks(delVectors, delTerms, delChunks, s.ID); err != nil {
-			return n, err
+			return fail(err)
 		}
 		if err := insertSessionChunks(insChunks, insVectors, insTerms, s.ID, r); err != nil {
-			return n, err
+			return fail(err)
 		}
-		if _, err := updIndexedAt.Exec(s.ID, s.UpdatedAt); err != nil {
-			return n, fmt.Errorf("update indexed_at %s: %w", s.ID, err)
+		stored[r.at] = true
+		processed++
+	}
+
+	for _, id := range gone {
+		if _, err := markGone.Exec(id); err != nil {
+			return processed, fmt.Errorf("mark %s deleted: %w", id, err)
 		}
 	}
 
+	// A stopped build may have skipped sessions. The next one starts from the
+	// first gap, so every session from there on is indexed again, whatever
+	// order the workers finished in. Sessions sharing that second are
+	// included, because the comparison is strictly greater.
+	if ctx.Err() != nil {
+		newMax = since
+		for n, ok := range stored {
+			if !ok {
+				break
+			}
+			newMax = max(newMax, sessions[n].UpdatedAt)
+		}
+	}
 	if _, err := tx.Exec(`INSERT INTO meta(key,value) VALUES('last_indexed_at',?)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, fmt.Sprint(newMax)); err != nil {
 		return processed, fmt.Errorf("update last_indexed_at: %w", err)
@@ -441,6 +483,39 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 		return processed, fmt.Errorf("commit: %w", err)
 	}
 	return processed, nil
+}
+
+// goneOrChanged compares the index with the titles of every session in the
+// source. It returns the sessions that the source no longer has, which are
+// marked as deleted, and those that have to be indexed again although their
+// updated_at did not move: a session that is back after being deleted, or one
+// whose title changed. changed holds the sessions this build already indexes.
+func (i *Index) goneOrChanged(titles map[string]string, changed []crushdb.Session) (gone, reindex []string, err error) {
+	changedIDs := make(map[string]bool, len(changed))
+	for _, s := range changed {
+		changedIDs[s.ID] = true
+	}
+	rows, err := i.conn.Query(`SELECT id, title, deleted FROM sessions`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, title string
+		var deleted int
+		if err := rows.Scan(&id, &title, &deleted); err != nil {
+			return nil, nil, err
+		}
+		sourceTitle, exists := titles[id]
+		switch {
+		case !exists:
+			gone = append(gone, id)
+		case changedIDs[id]:
+		case deleted == 1 || title != sourceTitle:
+			reindex = append(reindex, id)
+		}
+	}
+	return gone, reindex, rows.Err()
 }
 
 // deleteSessionChunks removes a session's chunks, their vectors and their terms.
@@ -501,7 +576,7 @@ func (i *Index) collectSession(src *crushdb.DB, sessionID string) (texts []strin
 	readSet := map[string]struct{}{}
 
 	// Prefer the files table (authoritative) for written paths.
-	wp, err := src.WrittenFilePaths(sessionID)
+	wp, err := src.FilePaths(sessionID, true)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -509,7 +584,7 @@ func (i *Index) collectSession(src *crushdb.DB, sessionID string) (texts []strin
 		writeSet[normalizePath(p)] = struct{}{}
 	}
 	// And read_files for read paths.
-	rp, err := src.ReadFilePaths(sessionID)
+	rp, err := src.FilePaths(sessionID, false)
 	if err != nil {
 		return nil, "", "", err
 	}

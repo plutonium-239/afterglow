@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"math"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"afterglow/internal/crushdb"
@@ -420,8 +422,169 @@ func TestOpenMigratesOldSchema(t *testing.T) {
 	}
 	defer idx.Close()
 	var version string
-	if err := idx.conn.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil || version != "4" {
-		t.Errorf("stored schema version %q, %v; want 4", version, err)
+	if err := idx.conn.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil || version != fmt.Sprint(schemaVersion) {
+		t.Errorf("stored schema version %q, %v; want %d", version, err, schemaVersion)
+	}
+}
+
+func TestBuildKeepsDeletedSessionsOutOfTheWay(t *testing.T) {
+	src, raw := openTestCrushDB(t,
+		testSource{id: "s1", texts: []string{"alpha"}, updatedAt: 1},
+		testSource{id: "s2", texts: []string{"beta"}, updatedAt: 2},
+		testSource{id: "s3", texts: []string{"gamma"}, updatedAt: 3},
+	)
+	idx := openTestIndex(t)
+	if _, err := idx.Build(context.Background(), src); err != nil {
+		t.Fatal(err)
+	}
+	// crush deletes s2.
+	if _, err := raw.Exec(`DELETE FROM sessions WHERE id = 's2'`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := idx.Build(context.Background(), src); err != nil || n != 0 {
+		t.Fatalf("build after a delete indexed %d sessions, err %v; want 0, nil", n, err)
+	}
+
+	// Deleted sessions are left out of the list and the searches, and of the
+	// conversation count.
+	if n, err := idx.Stats(); err != nil || n != 2 {
+		t.Errorf("stats %d, %v; want 2, nil", n, err)
+	}
+	if res, err := idx.ListSessions(false, 10); err != nil || len(res) != 2 {
+		t.Errorf("list has %+v, %v; want two sessions", res, err)
+	}
+	if res, err := idx.Search("beta", 10); err != nil || len(res) != 0 {
+		t.Errorf("search for beta: %+v, %v; want no results", res, err)
+	}
+
+	// The numbering keeps the deleted session, so no number changes.
+	oldest, err := idx.ListSessions(true, 10)
+	if err != nil || len(oldest) != 3 || oldest[1].SessionID != "s2" {
+		t.Errorf("oldest list is %+v, %v; want s1, s2, s3", oldest, err)
+	}
+
+	// With deleted sessions shown they take part again, marked as deleted.
+	idx.SetShowDeleted(true)
+	if n, err := idx.Stats(); err != nil || n != 3 {
+		t.Errorf("stats with deleted shown %d, %v; want 3, nil", n, err)
+	}
+	res, err := idx.Search("beta", 10)
+	if err != nil || len(res) != 1 || !res[0].Deleted || res[0].Title != "title of s2" {
+		t.Errorf("search for beta with deleted shown: %+v, %v; want s2, marked deleted", res, err)
+	}
+	if res, err := idx.ListSessions(false, 10); err != nil || len(res) != 3 {
+		t.Errorf("list with deleted shown is %+v, %v; want three sessions", res, err)
+	}
+	listed, _ := idx.ListSessions(false, 10)
+	for _, r := range listed {
+		if r.SessionID == "s2" && !r.Deleted {
+			t.Errorf("the list shows s2 as not deleted; want it marked deleted")
+		}
+	}
+
+	// A session that is back is indexed again and no longer deleted.
+	idx.SetShowDeleted(false)
+	if _, err := raw.Exec(`INSERT INTO sessions VALUES ('s2', '', 'title of s2', 1, 0, 0, 0, 1, 2)`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := idx.Build(context.Background(), src); err != nil || n != 1 {
+		t.Fatalf("build after the session is back indexed %d sessions, err %v; want 1, nil", n, err)
+	}
+	if res, err := idx.Search("beta", 10); err != nil || len(res) != 1 || res[0].Deleted {
+		t.Errorf("search for beta after it came back: %+v, %v; want s2, not deleted", res, err)
+	}
+}
+
+func TestBuildIndexesRenamedSession(t *testing.T) {
+	src, raw := openTestCrushDB(t, testSource{id: "s1", texts: []string{"alpha"}, updatedAt: 1})
+	idx := openTestIndex(t)
+	if _, err := idx.Build(context.Background(), src); err != nil {
+		t.Fatal(err)
+	}
+	// crush renames without touching updated_at.
+	if _, err := raw.Exec(`UPDATE sessions SET title = 'renamed' WHERE id = 's1'`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := idx.Build(context.Background(), src); err != nil || n != 1 {
+		t.Fatalf("build after a rename indexed %d sessions, err %v; want 1, nil", n, err)
+	}
+	for _, query := range []string{"renamed", "alpha"} {
+		res, err := idx.Search(query, 10)
+		if err != nil || len(res) != 1 || res[0].Title != "renamed" {
+			t.Errorf("search for %s: %+v, %v; want one result titled renamed", query, res, err)
+		}
+	}
+	// Nothing else changed, so the next build has nothing to do.
+	if n, err := idx.Build(context.Background(), src); err != nil || n != 0 {
+		t.Errorf("build after the rename indexed %d sessions, err %v; want 0, nil", n, err)
+	}
+}
+
+// The build is cancelled from inside the embedder, after its first call, so
+// it stops while sessions are still waiting.
+func TestBuildStoppedKeepsWhatItCollected(t *testing.T) {
+	sessions := make([]testSource, 40)
+	for n := range sessions {
+		sessions[n] = testSource{id: fmt.Sprintf("s%02d", n), texts: []string{"alpha"}, updatedAt: int64(n + 1)}
+	}
+	src, raw := openTestCrushDB(t, sessions...)
+	idx := openTestIndex(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var first sync.Once
+	idx.SetEmbedder(&Embedder{
+		embed: func(texts []string) ([][]float32, [][]models.SparseTerm, error) {
+			first.Do(cancel)
+			return fakeEmbed(texts)
+		},
+		query: fakeQuery,
+	})
+	if _, err := idx.Build(ctx, src); err != nil {
+		t.Fatalf("a stopped build returned %v; want no error", err)
+	}
+
+	// Some sessions were indexed and the rest were not.
+	indexed := countRows(t, idx, "sessions")
+	if indexed == 0 || indexed == int64(len(sessions)) {
+		t.Fatalf("a stopped build indexed %d of %d sessions; want some of them", indexed, len(sessions))
+	}
+	// Every session up to the point the build reached is stored, those of the
+	// last second included.
+	since, err := idx.LastIndexedAt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored int64
+	if err := idx.conn.QueryRow(`SELECT count(*) FROM sessions WHERE updated_at <= ?`, since).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	var reached int64
+	if err := raw.QueryRow(`SELECT count(*) FROM sessions WHERE updated_at <= ?`, since).Scan(&reached); err != nil {
+		t.Fatal(err)
+	}
+	if stored != reached {
+		t.Errorf("%d of the %d sessions up to %d are stored; want all of them", stored, reached, since)
+	}
+	// The sessions the next build picks up are exactly the missing ones.
+	picked, err := src.SessionsChangedSince(since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unindexed int64
+	if err := idx.conn.QueryRow(`SELECT count(*) FROM sessions WHERE updated_at > ?`, since).Scan(&unindexed); err != nil {
+		t.Fatal(err)
+	}
+	missing := len(sessions) - int(indexed)
+	if len(picked) != missing || unindexed != 0 {
+		t.Errorf("the next build picks up %d sessions, %d are not stored; want %d", len(picked), int64(len(sessions))-indexed-unindexed, missing)
+	}
+	// Finishing the work stores everything.
+	idx.SetEmbedder(fakeEmbedder())
+	if _, err := idx.Build(context.Background(), src); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := idx.Stats(); err != nil || n != int64(len(sessions)) {
+		t.Errorf("stats %d, %v after the second build; want %d, nil", n, err, len(sessions))
 	}
 }
 

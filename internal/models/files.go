@@ -27,6 +27,9 @@ const (
 	// modelDownloadTimeout bounds the download of one file when the caller's
 	// context has no deadline of its own.
 	modelDownloadTimeout = 60 * time.Second
+	// modelFileMaxBytes caps the download of one file, so a broken server
+	// response cannot fill the disk. The largest model file is about 18MB.
+	modelFileMaxBytes = 64 << 20
 )
 
 // pinnedFile is one file of a model with the sha256 it must have.
@@ -237,7 +240,7 @@ func download(ctx context.Context, path, sha256Hex, url string) error {
 	}
 	defer os.Remove(tmp.Name())
 	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmp, h), resp.Body); err != nil {
+	if _, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, modelFileMaxBytes)); err != nil {
 		tmp.Close()
 		return err
 	}

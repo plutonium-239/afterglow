@@ -72,13 +72,19 @@ func (i *Index) SetEmbedder(e *Embedder) {
 	i.embedder = e
 }
 
-// HasEmbedder reports whether semantic search is available on this index.
-func (i *Index) HasEmbedder() bool { return i.embedder != nil }
-
 // HasChunks reports whether any chunk embeddings are stored. Without them a
 // query can only be answered by keywords.
 func (i *Index) HasChunks() bool {
 	return i.conn.QueryRow(`SELECT 1 FROM chunks LIMIT 1`).Scan(new(int)) == nil
+}
+
+// liveChunks is the JOIN that keeps the chunks of deleted sessions out of a
+// query over chunks c, or "" when deleted sessions are shown.
+func (i *Index) liveChunks() string {
+	if i.showDeleted {
+		return ""
+	}
+	return ` JOIN sessions s ON s.id = c.session_id AND s.deleted = 0`
 }
 
 // vectorBlob encodes v in the format vec0 reads: little-endian float32 values.
@@ -113,7 +119,7 @@ func (i *Index) NearestChunks(vec []float32, k int) ([]ChunkHit, error) {
 			WHERE embedding MATCH ? AND k = ?
 			ORDER BY distance
 		) v
-		JOIN chunks c ON c.rowid = v.rowid
+		JOIN chunks c ON c.rowid = v.rowid`+i.liveChunks()+`
 		ORDER BY v.distance`, vectorBlob(vec), k)
 	if err != nil {
 		return nil, fmt.Errorf("nearest chunks: %w", err)
@@ -153,7 +159,7 @@ func (i *Index) ChunksByTerms(terms []models.SparseTerm, k int) ([]ChunkHit, err
 		SELECT ct.chunk, c.session_id, SUM(ct.weight * q.weight) AS score, c.text
 		FROM (`+query.String()+`) q
 		JOIN chunk_terms ct ON ct.term = q.term
-		JOIN chunks c ON c.rowid = ct.chunk
+		JOIN chunks c ON c.rowid = ct.chunk`+i.liveChunks()+`
 		GROUP BY ct.chunk, c.session_id
 		ORDER BY score DESC
 		LIMIT ?`, append(args, k)...)

@@ -30,6 +30,9 @@ type Result struct {
 	SparseScore float64
 	FusedScore  float64
 	ChunkID     int64
+	// Deleted is true for a session that crush deleted, which only shows
+	// when deleted sessions are shown (Index.SetShowDeleted).
+	Deleted bool
 }
 
 // Search runs the user's free-text query against the conversations FTS5 table
@@ -50,7 +53,13 @@ func (i *Index) Search(query string, limit int) ([]Result, error) {
 		limit = 50
 	}
 
-	const q = `
+	// Deleted sessions are left out unless they are shown. Done in SQL, so
+	// they do not use up places in the result set.
+	visible := ""
+	if !i.showDeleted {
+		visible = " AND s.deleted = 0"
+	}
+	q := `
 		SELECT
 			c.session_id,
 			COALESCE(s.title,''),
@@ -60,10 +69,11 @@ func (i *Index) Search(query string, limit int) ([]Result, error) {
 			COALESCE(s.updated_at,0),
 			substring(snippet(conversations, 1, '«', '»', '…', 8), 1, 160) AS title_snip,
 			substring(replace(replace(c.written_files, char(10), ' '), char(13), ' '), 1, 200) AS wfiles_snip,
-			substring(replace(replace(c.read_files, char(10), ' '), char(13), ' '), 1, 200) AS rfiles_snip
+			substring(replace(replace(c.read_files, char(10), ' '), char(13), ' '), 1, 200) AS rfiles_snip,
+			COALESCE(s.deleted, 0)
 		FROM conversations c
 		JOIN sessions s ON s.id = c.session_id
-		WHERE conversations MATCH ?
+		WHERE conversations MATCH ?` + visible + `
 		ORDER BY score DESC
 		LIMIT ?`
 
@@ -81,7 +91,7 @@ func (i *Index) Search(query string, limit int) ([]Result, error) {
 		if err := rows.Scan(&r.SessionID, &r.Title, &r.Score, &r.MessageCount,
 			&r.CreatedAt, &r.UpdatedAt,
 			&r.TitleSnippet,
-			&r.WrittenFilesSnippet, &r.ReadFilesSnippet); err != nil {
+			&r.WrittenFilesSnippet, &r.ReadFilesSnippet, &r.Deleted); err != nil {
 			return nil, fmt.Errorf("scan result: %w", err)
 		}
 		out = append(out, r)
@@ -204,58 +214,40 @@ func FormatTime(sec int64) string {
 	return time.Unix(sec, 0).Format("2006-01-02 15:04")
 }
 
-// ListOldest returns sessions ordered by created_at ascending (oldest first),
-// used to build a stable numbering that doesn't shift when new conversations are
-// added (new conversations get appended at the end).
-func (i *Index) ListOldest(limit int) ([]Result, error) {
-	if limit <= 0 {
-		limit = 100000
-	}
-	rows, err := i.conn.Query(`
-		SELECT id, title, 0.0, message_count, created_at, updated_at, '', '', '', ''
-		FROM sessions
-		ORDER BY created_at ASC, id ASC
-		LIMIT ?`, limit)
-	if err != nil {
-		return nil, fmt.Errorf("list oldest: %w", err)
-	}
-	defer rows.Close()
-	var out []Result
-	for rows.Next() {
-		var r Result
-		if err := rows.Scan(&r.SessionID, &r.Title, &r.Score, &r.MessageCount,
-			&r.CreatedAt, &r.UpdatedAt, &r.TitleSnippet, &r.BodySnippet,
-			&r.WrittenFilesSnippet, &r.ReadFilesSnippet); err != nil {
-			return nil, fmt.Errorf("scan oldest: %w", err)
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-// ListRecent returns the most recently updated sessions, newest first, for the
-// empty-query browse view. It does no full-text matching.
-func (i *Index) ListRecent(limit int) ([]Result, error) {
+// ListSessions returns sessions without search snippets, for the browse list.
+// With oldest true they come by created_at ascending, oldest first, which
+// gives the stable numbering of the conversations and includes the sessions
+// crush deleted, so the numbers of the others do not change. Otherwise they
+// come by updated_at descending, newest first, without the deleted ones unless
+// they are shown.
+func (i *Index) ListSessions(oldest bool, limit int) ([]Result, error) {
 	if limit <= 0 {
 		limit = 100
 	}
+	order, visible := "updated_at DESC", ""
+	if oldest {
+		order = "created_at ASC, id ASC"
+	} else if !i.showDeleted {
+		visible = " WHERE deleted = 0"
+	}
 	rows, err := i.conn.Query(`
-		SELECT id, title, 0.0, message_count, created_at, updated_at, '', '', '', ''
-		FROM sessions
-		ORDER BY updated_at DESC
+		SELECT id, title, message_count, created_at, updated_at, deleted
+		FROM sessions`+visible+`
+		ORDER BY `+order+`
 		LIMIT ?`, limit)
 	if err != nil {
-		return nil, fmt.Errorf("list recent: %w", err)
+		return nil, fmt.Errorf("list sessions: %w", err)
 	}
 	defer rows.Close()
 	var out []Result
 	for rows.Next() {
 		var r Result
-		if err := rows.Scan(&r.SessionID, &r.Title, &r.Score, &r.MessageCount,
-			&r.CreatedAt, &r.UpdatedAt, &r.TitleSnippet, &r.BodySnippet,
-			&r.WrittenFilesSnippet, &r.ReadFilesSnippet); err != nil {
-			return nil, fmt.Errorf("scan recent: %w", err)
+		var deleted int
+		if err := rows.Scan(&r.SessionID, &r.Title, &r.MessageCount,
+			&r.CreatedAt, &r.UpdatedAt, &deleted); err != nil {
+			return nil, fmt.Errorf("scan session: %w", err)
 		}
+		r.Deleted = deleted == 1
 		out = append(out, r)
 	}
 	return out, rows.Err()

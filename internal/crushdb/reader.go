@@ -15,7 +15,6 @@ import (
 
 // DB is a read-only handle to a crush.db file.
 type DB struct {
-	path string
 	conn *sql.DB
 }
 
@@ -37,7 +36,7 @@ func Open(path string) (*DB, error) {
 		conn.Close()
 		return nil, fmt.Errorf("ping crushdb: %w", err)
 	}
-	return &DB{path: path, conn: conn}, nil
+	return &DB{conn: conn}, nil
 }
 
 // Close releases the underlying connection.
@@ -47,9 +46,6 @@ func (d *DB) Close() error {
 	}
 	return d.conn.Close()
 }
-
-// Path returns the filesystem path of the source database.
-func (d *DB) Path() string { return d.path }
 
 // Session is a flattened row from the sessions table plus derived stats.
 type Session struct {
@@ -65,15 +61,34 @@ type Session struct {
 }
 
 // SessionsChangedSince returns sessions whose updated_at is strictly greater
-// than since (Unix milliseconds). Pass 0 to return every session. Rows are
+// than since (Unix seconds). Pass 0 to return every session. Rows are
 // ordered by updated_at ascending so the caller can stream in stable order.
 func (d *DB) SessionsChangedSince(since int64) ([]Session, error) {
+	return d.sessions("updated_at > ?", since)
+}
+
+// SessionsWithIDs returns the sessions with the given ids, ordered by
+// updated_at ascending.
+func (d *DB) SessionsWithIDs(ids []string) ([]Session, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, len(ids))
+	for n, id := range ids {
+		args[n] = id
+	}
+	return d.sessions("id IN ("+marks+")", args...)
+}
+
+// sessions runs a query over the sessions table, ordered by updated_at.
+func (d *DB) sessions(where string, args ...any) ([]Session, error) {
 	rows, err := d.conn.Query(`
 		SELECT id, COALESCE(parent_session_id,''), title, message_count,
 		       prompt_tokens, completion_tokens, cost, created_at, updated_at
 		FROM sessions
-		WHERE updated_at > ?
-		ORDER BY updated_at ASC`, since)
+		WHERE `+where+`
+		ORDER BY updated_at ASC`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query sessions: %w", err)
 	}
@@ -93,18 +108,22 @@ func (d *DB) SessionsChangedSince(since int64) ([]Session, error) {
 	return out, rows.Err()
 }
 
-// MaxUpdatedAt returns the highest updated_at across all sessions, or 0 if
-// there are none. Used by the indexer to track progress without re-scanning.
-func (d *DB) MaxUpdatedAt() (int64, error) {
-	var ts sql.NullInt64
-	err := d.conn.QueryRow(`SELECT MAX(updated_at) FROM sessions`).Scan(&ts)
+// SessionTitles returns the title of every session, by id.
+func (d *DB) SessionTitles() (map[string]string, error) {
+	rows, err := d.conn.Query(`SELECT id, title FROM sessions`)
 	if err != nil {
-		return 0, fmt.Errorf("max updated_at: %w", err)
+		return nil, fmt.Errorf("query session titles: %w", err)
 	}
-	if !ts.Valid {
-		return 0, nil
+	defer rows.Close()
+	titles := map[string]string{}
+	for rows.Next() {
+		var id, title string
+		if err := rows.Scan(&id, &title); err != nil {
+			return nil, fmt.Errorf("scan session title: %w", err)
+		}
+		titles[id] = title
 	}
-	return ts.Int64, nil
+	return titles, rows.Err()
 }
 
 // File is a row from the files table (a versioned snapshot of a written file).
@@ -117,33 +136,18 @@ type File struct {
 	UpdatedAt int64
 }
 
-// WrittenFilePaths returns distinct file paths that were created/edited in a
-// session, drawn from the files table. These are the authoritative record of
-// files crush actually persisted.
-func (d *DB) WrittenFilePaths(sessionID string) ([]string, error) {
-	rows, err := d.conn.Query(`
-		SELECT DISTINCT path FROM files WHERE session_id = ? ORDER BY path`, sessionID)
-	if err != nil {
-		return nil, fmt.Errorf("query files: %w", err)
+// FilePaths returns the distinct paths of the files a session wrote (written)
+// or only read. Written paths come from the files table, the authoritative
+// record of what crush persisted; read paths from read_files.
+func (d *DB) FilePaths(sessionID string, written bool) ([]string, error) {
+	table := "read_files"
+	if written {
+		table = "files"
 	}
-	defer rows.Close()
-	var paths []string
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			return nil, err
-		}
-		paths = append(paths, p)
-	}
-	return paths, rows.Err()
-}
-
-// ReadFilePaths returns distinct paths recorded as read by the session.
-func (d *DB) ReadFilePaths(sessionID string) ([]string, error) {
 	rows, err := d.conn.Query(`
-		SELECT DISTINCT path FROM read_files WHERE session_id = ? ORDER BY path`, sessionID)
+		SELECT DISTINCT path FROM `+table+` WHERE session_id = ? ORDER BY path`, sessionID)
 	if err != nil {
-		return nil, fmt.Errorf("query read_files: %w", err)
+		return nil, fmt.Errorf("query %s: %w", table, err)
 	}
 	defer rows.Close()
 	var paths []string
