@@ -16,6 +16,14 @@ FTS5 index is written next to it (`<name>.afterglow.idx`).
 go build -o afterglow .
 ```
 
+A build without debug information is about a quarter smaller, and is what
+the GitHub workflows produce for Linux, macOS and Windows (64-bit Intel and
+Arm):
+
+```sh
+go build -trimpath -ldflags="-s -w" -o afterglow .
+```
+
 Go 1.27 or newer is required (the embedding models run on GoMLX). No CGO is
 required (`modernc.org/sqlite` is a pure-Go SQLite with FTS5 enabled
 by default). The ASCII title banner is rendered with the

@@ -12,6 +12,7 @@ The original project spec lives in `TASK.md`; `README.md` is the user-facing doc
 
 ```sh
 go build -o afterglow .        # build the binary into ./afterglow
+go build -trimpath -ldflags="-s -w" -o afterglow .   # the same, without debug information (a quarter smaller)
 go run . [path/to/crush.db]   # build + run in one step (default db: .crush/crush.db)
 go vet ./...                  # there is no linter config; use go vet
 go test ./...                 # plain unit tests, fast, no model files needed
@@ -25,7 +26,12 @@ go test -tags fixtures -run TestQueryComparison -v ./internal/index/
 - No CGO is required. SQLite is `modernc.org/sqlite` (pure Go) with FTS5 enabled by default — do not swap in `mattn/go-sqlite3`, it would break the no-CGO build and the FTS5 `porter trigram` tokenizer usage. Keep it at v1.62.0 or newer, which includes the `vec` extension.
 - Go 1.27 or newer is required (`go 1.27` in `go.mod`), because GoMLX needs it. That line is a minimum version, not a pin: raise it when a dependency needs a newer Go.
 - Runtime deps on PATH: `crush` (for the session view and `--session` resume) and `moor` (embedded as a Go library for the in-conversation pager). afterglow degrades gracefully if `crush` is missing.
-- `go.mod` has a `replace` directive pointing `github.com/walles/moor/v2` at a local fork (`/Users/pu239/moor`) on branch `pu239/embed-custom-screen`. The fork adds `PageFromStreamWithScreen` (accepts a custom `twin.Screen`) and `NewEventRune`/`NewEventKeyCode`/`NewEventMouse` constructors. Do not remove the `replace` or upgrade moor without rebasing the fork.
+
+## GitHub workflows
+
+- `.github/workflows/build.yml` builds on every push to `main` and when started by hand on any branch. It cross-compiles six binaries on one Linux runner (`linux`, `darwin` and `windows`, each `amd64` and `arm64`) with `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"`, and uploads each one as a `.tar.gz` with a sha256 file. No release is published.
+- `.github/workflows/test.yml` runs on pull requests: `go vet ./...` and `go test ./...` on Linux, macOS and Windows. It uses no build tags and no race detector.
+- Go comes from the `go` line of `go.mod`, so raise that line when the builds must move to a newer Go.
 
 ## Project layout
 
@@ -183,12 +189,12 @@ The detail pane uses moor as a Go library, not a subprocess. The architecture:
 - **Render caching**: `Render()` skips work if `version == lastRenderedVersion`. `resize()` invalidates the cache (`lastRenderedVersion = version + 1`, `cachedRender = ""`) so stale content at old dimensions is never returned.
 - **Event forwarding**: `handleDetailKeys` translates `tea.KeyMsg` → `twin.Event` via `teaKeyToTwinEvent` and sends to `screen.Events()`. Coalesced runes ("jjj") are sent individually via `sendRunesToMoor`. Mouse wheel events are forwarded as `twin.NewEventMouse`.
 - **Key conflict resolution**: when the detail pane is focused, `updateBrowse` only intercepts `ctrl+c`, `ctrl+o`, `ctrl+y`, and `tab`. Everything else goes to moor. moor handles `q` (exit → `moorDoneMsg` → `closeDetail`), `esc`, `/`, `&`, `j`/`k`, etc.
-- **Lifecycle**: `openDetail` fetches `crush session show` via PTY → `moorContentMsg` → creates `bubbleScreen` + starts `moor.PageFromStreamWithScreen` in a goroutine + starts `moorTick`. `closeDetail` is the **single owner of the `bubbleScreen` lifecycle**: it calls `screen.Close()` (which sends `EventExit` to unblock the moor goroutine) whether moor exited on its own (`q` → `moorDoneMsg` → `closeDetail`) or the user closed the pane (`esc` → `closeDetail`). moor no longer closes a caller-supplied screen — the caller owns the lifecycle per the fork's `PageFromStreamWithScreen` contract. `moorDoneMsg` just sets status and delegates to `closeDetail`; it does not touch `detailScreen` itself.
+- **Lifecycle**: `openDetail` fetches `crush session show` via PTY → `moorContentMsg` → creates `bubbleScreen` + starts `moor.PageFromStreamWithScreen` in a goroutine + starts `moorTick`. `closeDetail` is the **single owner of the `bubbleScreen` lifecycle**: it calls `screen.Close()` (which sends `EventExit` to unblock the moor goroutine) whether moor exited on its own (`q` → `moorDoneMsg` → `closeDetail`) or the user closed the pane (`esc` → `closeDetail`). moor no longer closes a caller-supplied screen — the caller owns the lifecycle per the `PageFromStreamWithScreen` contract. `moorDoneMsg` just sets status and delegates to `closeDetail`; it does not touch `detailScreen` itself.
 - **Rendering**: `Render()` mirrors twin's `renderLine` — wide-rune continuation cells are skipped, trailing whitespace is stripped with background-color awareness, `\x1b[K` clears stale EOL content.
 
 ### Why moor is embedded, not subprocessed
 
-moor is a full-screen pager that uses `twin` (its own terminal screen library). It cannot be rendered inside a bubbletea pane as a subprocess — `tea.ExecProcess` takes over the whole terminal. The fork adds `PageFromStreamWithScreen(reader, screen, options)` which accepts a custom `twin.Screen`, enabling moor to render into our `bubbleScreen` instead of the real terminal. The fork also adds `NewEventRune`/`NewEventKeyCode`/`NewEventMouse` constructors because `twin`'s event structs have unexported fields — without these, external code cannot create events to feed into a custom screen.
+moor is a full-screen pager that uses `twin` (its own terminal screen library). It cannot be rendered inside a bubbletea pane as a subprocess — `tea.ExecProcess` takes over the whole terminal. `PageFromStreamWithScreen(reader, screen, options)` in moor (since v2.19.0) accepts a custom `twin.Screen`, enabling moor to render into our `bubbleScreen` instead of the real terminal. Events are sent to `screen.Events()` as plain `twin.EventRune` / `twin.EventMouse` values.
 
 ## Conventions and gotchas
 
@@ -226,4 +232,4 @@ moor is a full-screen pager that uses `twin` (its own terminal screen library). 
 - Keep `README.md` in sync with user-visible behavior (keys, index columns, run/build instructions).
 - At the end of a task, check what you changed against `README.md` and this file: names of functions and files, keys, flags and behavior that the task changed. Update whatever no longer matches before you report the task as done.
 - `crushdb.HashID` must stay byte-for-byte identical to crush's `internal/session.HashID` (hex XXH3 of the UUID) — if crush ever changes it, session ids and `crush session show` resolution break.
-- The moor fork (`replace` in `go.mod`) has three commits: `PageFromStreamWithScreen`, event constructors, and the screen-ownership fix (moor no longer closes a caller-supplied screen; the caller owns the lifecycle, and `Options.QuitIfOneScreen` is rejected for caller-supplied screens). afterglow's `closeDetail` is the single owner of the `bubbleScreen` lifecycle — it calls `screen.Close()` whether moor exited on its own (`q` → `moorDoneMsg`) or the user closed the pane (`esc`). The fork's `twin.Screen` also now requires a no-op `SetProgress(state, percent)` (OSC 9;4 progress bar); `bubbleScreen` implements it as a no-op since the host TUI owns the terminal. If you need to change `twin` or `pkg/moor`, do it in the fork at `/Users/pu239/moor` on branch `pu239/embed-custom-screen`, not in this repo.
+- moor and twin are the released modules named in `go.mod`; there is no `replace` and no fork to rebase. `moor.PageFromStreamWithScreen` (v2.19.0) does not close a caller-supplied screen and rejects `Options.QuitIfOneScreen`, and `twin.Screen` requires `SetProgress(state, percent)` (OSC 9;4 progress bar), which `bubbleScreen` implements as a no-op since the host TUI owns the terminal. Afterglow's `closeDetail` is the single owner of the `bubbleScreen` lifecycle — it calls `screen.Close()` whether moor exited on its own (`q` → `moorDoneMsg`) or the user closed the pane (`esc`). Check that these three still hold before upgrading either module.
