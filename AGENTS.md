@@ -22,7 +22,7 @@ go test -race -tags fixtures ./internal/models/
 go test -tags fixtures -run TestQueryComparison -v ./internal/index/
 ```
 
-- No CGO is required. SQLite is `modernc.org/sqlite` (pure Go) with FTS5 enabled by default — do not swap in `mattn/go-sqlite3`, it would break the no-CGO build and the FTS5 `porter trigram` tokenizer usage. Keep it at v1.54.0, which includes the `vec` extension.
+- No CGO is required. SQLite is `modernc.org/sqlite` (pure Go) with FTS5 enabled by default — do not swap in `mattn/go-sqlite3`, it would break the no-CGO build and the FTS5 `porter trigram` tokenizer usage. Keep it at v1.62.0 or newer, which includes the `vec` extension.
 - Go 1.27 or newer is required (`go 1.27` in `go.mod`), because GoMLX needs it. That line is a minimum version, not a pin: raise it when a dependency needs a newer Go.
 - Runtime deps on PATH: `crush` (for the session view and `--session` resume) and `moor` (embedded as a Go library for the in-conversation pager). afterglow degrades gracefully if `crush` is missing.
 - `go.mod` has a `replace` directive pointing `github.com/walles/moor/v2` at a local fork (`/Users/pu239/moor`) on branch `pu239/embed-custom-screen`. The fork adds `PageFromStreamWithScreen` (accepts a custom `twin.Screen`) and `NewEventRune`/`NewEventKeyCode`/`NewEventMouse` constructors. Do not remove the `replace` or upgrade moor without rebasing the fork.
@@ -35,7 +35,8 @@ internal/crushdb/              READ-ONLY reader for a crush.db
   reader.go                     DB handle, schema verify, sessions/messages/files queries, HashID/ShortID
   parts.go                      message-parts JSON parsing for indexing (PartsExtract)
 internal/index/                sidecar index: FTS5 keyword index + chunk vectors and terms
-  index.go                      schema + migration, Open/Close, incremental Build, collectSession
+  index.go                      Open/Close, adoption of indexes made before goose, incremental Build, collectSession
+  migrations/*.sql              goose migrations: 00001_init, 00002_chunks, 00003_keep_deleted
   search.go                     Search, ListSessions, BuildMatchExpr, FormatTime
   excerpt.go                    body excerpt built in Go: excerpt, queryWords
   blended.go                    SearchBlended and Reciprocal Rank Fusion
@@ -86,7 +87,26 @@ Result scores are shown as a **percentage of the strongest hit** in the result s
 
 ### Index schema versioning
 
-`index.schemaVersion` (currently **5**) is stored in the `meta` table. On `Open`, `migrateSchema` drops every index table when the stored version differs from the current one, then `schema` is re-applied and a full rebuild repopulates it. So changing the schema or tokenizer just requires bumping `schemaVersion` — no manual `.afterglow.idx` deletion needed.
+The index schema is managed by goose (`github.com/pressly/goose/v3`), run as a library by `index.Open` on every start. The migrations are the embedded SQL files in `internal/index/migrations/`, numbered from 1. goose records the applied ones in the `goose_db_version` table of the index; there is no schema version in `meta` any more and no `schemaVersion` constant.
+
+- **To change the schema, add a migration file** with the next number. Write it so that it keeps the stored data: goose runs it on the user's existing index. There are no Down sections, because the app never rolls back.
+- **Goose runs each migration in a transaction.** A statement with semicolons inside it needs `-- +goose StatementBegin` and `-- +goose StatementEnd` around it.
+- **A change to what `Build` stores needs a new index of every session.** goose only changes the tables; it does not know how to fill a new column. Make the migration delete the `embedded` key and set `last_indexed_at` to `0` in `meta`, so the next build indexes every session again.
+- **The `conversations` tokenizer is fixed when the table is created.** To change it, a migration has to drop and recreate the table, and fill it again as above.
+- **A statement that must not fail on an index that already has it uses `IF NOT EXISTS`.** The first two migrations are written this way, because they also run on an index made before goose (see below).
+
+#### Indexes made before goose
+
+An index made by a release before goose has no `goose_db_version` table and its schema version in `meta.schema_version`. `adoptLegacyIndex` (`index.go`) runs before goose on every start and leaves such a file ready for goose:
+
+| Stored version | What happens |
+| ---: | --- |
+| 5 | goose is told migrations 1, 2 and 3 are applied. Nothing else changes. |
+| 4 | goose is told migrations 1 and 2 are applied and runs 3. The stored sessions, chunks, vectors and terms are kept. |
+| 3 | goose is told migration 1 is applied and runs 2 and 3. The stored sessions are kept; the chunks are filled by the next build with an embedder. |
+| anything else, or no `meta` table | Every table is dropped and all migrations run. Versions 1 and 2 were never released, so their shape is unknown. |
+
+After adoption the `schema_version` key is removed from `meta`, so goose's table is the only record. goose cannot tell whether its table exists on SQLite: it looks for the row of version 0 that it writes when it creates the table. An adoption that writes the table must write that row too, or goose fails with "table goose_db_version already exists".
 
 ## Deleted and renamed sessions
 
@@ -109,7 +129,7 @@ Every non-empty query is answered by three legs: keywords (`Search`), dense vect
 ### Chunks and their storage
 
 - `chunkSession` (`chunk.go`) cuts the per-message texts of a session in order. Pieces are about 800 characters. A cut sits after the last paragraph break before the limit, else after the last line break, else at the limit itself on a character boundary, so a multi-byte character is never split. A cut never sits within 200 characters of the start of a piece. A leftover under 200 characters is joined to the previous piece unless it is the only piece.
-- The schema (version 4) added `chunks(rowid, session_id, ordinal, text)`, `chunk_vectors` (a vec0 table, `float[256]` with cosine distance, rowid equal to the chunk rowid) and `chunk_terms(term, chunk, weight)`. `chunk_vectors` needs the blank import of `modernc.org/sqlite/vec`, which `index.go` has. Vectors are passed as little-endian float32 blobs (`vectorBlob`).
+- Migration 2 (`00002_chunks.sql`) added `chunks(rowid, session_id, ordinal, text)`, `chunk_vectors` (a vec0 table, `float[256]` with cosine distance, rowid equal to the chunk rowid) and `chunk_terms(term, chunk, weight)`. `chunk_vectors` needs the blank import of `modernc.org/sqlite/vec`, which `index.go` has. Vectors are passed as little-endian float32 blobs (`vectorBlob`).
 - vec0 rejects `INSERT OR REPLACE` on an existing rowid, so replacing a session's chunks is always a delete followed by an insert.
 - `meta.embedded` is set to `1` when a build with an embedder commits. When an embedder is set and the key is absent, `Build` indexes every session again, which fills the chunks of an index that was built without models. A build that fails or is cancelled does not set the key.
 - For the sample database: about 7,700 pieces, a 64MB index file, and about 10 seconds for the first build on 60 conversations.
@@ -198,7 +218,7 @@ moor is a full-screen pager that uses `twin` (its own terminal screen library). 
 
 ## When making changes
 
-- After touching the index schema, tokenizer, or `Build`, bump `index.schemaVersion` so `migrateSchema` drops and rebuilds; then run and confirm a clean rebuild works. (No need to delete `.afterglow.idx` by hand.)
+- After changing the index schema, add a goose migration instead of changing an old one, and keep the stored data (see "Index schema versioning"). Extend `TestOpenMigratesOldSchema` when the change affects how an old index is adopted, and confirm a fresh index and the sample index both start.
 - After touching `PartsExtract`, rebuild the index and re-open a conversation to verify both indexing and the detail view still render sensibly.
 - After touching `renderResult` or anything that changes the number of lines per result, check that every result still renders the same number of lines (see "Selection scroll math").
 - After touching layout/header/banner code, test the total output height at multiple terminal sizes (e.g. 52 rows × 120/176/200 cols) with both banner and compact header — the total must equal the terminal height exactly or the terminal scrolls. Use `lipgloss.Height(m.headerView())` as the single source of truth for header height; never reintroduce a separate `headerHeight()` function.

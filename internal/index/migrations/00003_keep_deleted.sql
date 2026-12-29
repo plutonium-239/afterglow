@@ -1,0 +1,3 @@
+-- +goose Up
+ALTER TABLE sessions ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0;
+DROP TABLE IF EXISTS indexed_at;

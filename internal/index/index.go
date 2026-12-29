@@ -28,78 +28,36 @@ package index
 import (
 	"context"
 	"database/sql"
+	"embed"
 	"errors"
 	"fmt"
+	"io/fs"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
-	"afterglow/internal/crushdb"
-	"afterglow/internal/models"
+	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/database"
 
 	_ "modernc.org/sqlite"
 	_ "modernc.org/sqlite/vec"
+
+	"afterglow/internal/crushdb"
+	"afterglow/internal/models"
 )
 
 // Column weights passed to bm25(). Order matches the conversations FTS5 schema
 // below: session_id(0), title, body, written_files, read_files.
 var bm25Weights = []float64{0.0, 2.0, 1.0, 4.0, 0.4}
 
-// schemaVersion is bumped whenever the index schema or tokenizer changes. On
-// mismatch with an existing index file the whole index is dropped and rebuilt
-// from scratch; there is no in-place migration.
-const schemaVersion = 5
+//go:embed migrations/*.sql
+var migrations embed.FS
 
 // embeddingDim is the width of the vectors stored in chunk_vectors. It is
 // fixed in the schema, so NewEmbedder rejects a dense model with another width.
 const embeddingDim = 256
-
-// schema is applied to a fresh index database. A session stays in the index
-// after crush deletes it, marked in deleted, so that the numbers of the other
-// conversations do not change.
-const schema = `
-CREATE TABLE IF NOT EXISTS meta (
-	key   TEXT PRIMARY KEY,
-	value TEXT NOT NULL
-);
-CREATE TABLE sessions (
-	id                 TEXT PRIMARY KEY,
-	title              TEXT NOT NULL,
-	parent_session_id  TEXT NOT NULL DEFAULT '',
-	message_count      INTEGER NOT NULL DEFAULT 0,
-	prompt_tokens      INTEGER NOT NULL DEFAULT 0,
-	completion_tokens  INTEGER NOT NULL DEFAULT 0,
-	cost               REAL NOT NULL DEFAULT 0.0,
-	created_at         INTEGER NOT NULL,
-	updated_at         INTEGER NOT NULL,
-	deleted            INTEGER NOT NULL DEFAULT 0
-);
-CREATE VIRTUAL TABLE IF NOT EXISTS conversations USING fts5(
-	session_id     UNINDEXED,
-	title,
-	body,
-	written_files,
-	read_files,
-	tokenize = 'porter trigram'
-);
-CREATE TABLE IF NOT EXISTS chunks (
-	rowid      INTEGER PRIMARY KEY,
-	session_id TEXT NOT NULL,
-	ordinal    INTEGER NOT NULL,
-	text       TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS chunks_by_session ON chunks(session_id);
-CREATE VIRTUAL TABLE IF NOT EXISTS chunk_vectors USING vec0(
-	embedding float[256] distance_metric=cosine
-);
-CREATE TABLE IF NOT EXISTS chunk_terms (
-	term   INTEGER NOT NULL,
-	chunk  INTEGER NOT NULL,
-	weight REAL NOT NULL,
-	PRIMARY KEY(term, chunk)
-) WITHOUT ROWID;
-`
 
 // Index owns the sidecar index database.
 type Index struct {
@@ -116,39 +74,94 @@ func Open(path string) (*Index, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open index: %w", err)
 	}
-	// If an existing index was built under a different schema version, drop it
-	// and rebuild from scratch. CREATE IF NOT EXISTS then re-applies the current
-	// schema. We drop *before* applying so the new tokenizer/options take
-	// effect (FTS5 virtual tables keep their tokenizer at creation time).
-	if err := migrateSchema(conn); err != nil {
+	ctx := context.Background()
+	if err := adoptLegacyIndex(ctx, conn); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("adopt index: %w", err)
+	}
+	// goose logs every migration to stdout, which would break the TUI.
+	files, err := fs.Sub(migrations, "migrations")
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("migrations: %w", err)
+	}
+	migrator, err := goose.NewProvider(goose.DialectSQLite3, conn, files, goose.WithLogger(goose.NopLogger()))
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("migrations: %w", err)
+	}
+	if _, err := migrator.Up(ctx); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
-	}
-	if _, err := conn.Exec(schema); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("apply schema: %w", err)
-	}
-	if _, err := conn.Exec(`INSERT INTO meta(key,value) VALUES('schema_version',?)
-		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, fmt.Sprint(schemaVersion)); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("set schema_version: %w", err)
 	}
 	idx := &Index{conn: conn}
 	return idx, nil
 }
 
-// migrateSchema drops every index table when the stored schema_version differs
-// from the current one (including a brand-new file where meta is absent, in
-// which case there is nothing to drop). A full rebuild then repopulates it.
-func migrateSchema(conn *sql.DB) error {
-	var stored sql.NullString
-	_ = conn.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&stored)
-	if stored.Valid && stored.String == fmt.Sprint(schemaVersion) {
+// adoptLegacyIndex prepares an index made before goose, which has its version
+// in meta.schema_version and no goose_db_version table. Versions 3, 4 and 5
+// are the first three migrations with one, two or three of them applied, so
+// goose is told as much and then runs the rest on the stored data. Versions 1
+// and 2 were never released and their shape is unknown, so any other version
+// is dropped and built again.
+func adoptLegacyIndex(ctx context.Context, conn *sql.DB) error {
+	var tracked, hasMeta int
+	const q = `SELECT (SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?),
+		(SELECT count(*) FROM sqlite_master WHERE type='table' AND name='meta')`
+	if err := conn.QueryRow(q, goose.DefaultTablename).Scan(&tracked, &hasMeta); err != nil {
+		return err
+	}
+	if tracked > 0 {
 		return nil
 	}
-	// Order matters: drop the virtual tables and the tables that reference
-	// chunk rowids first. IF EXISTS keeps this a no-op on a fresh file, and it
-	// covers indexed_at, which indexes older than version 5 have.
+	if hasMeta == 0 {
+		return dropLegacyTables(conn)
+	}
+	var version sql.NullString
+	if err := conn.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read schema_version: %w", err)
+	}
+	applied := 0
+	if v, err := strconv.Atoi(version.String); err == nil && v >= 3 && v <= 5 {
+		applied = v - 2
+	}
+	if applied == 0 {
+		return dropLegacyTables(conn)
+	}
+	store, err := database.NewStore(goose.DialectSQLite3, goose.DefaultTablename)
+	if err != nil {
+		return err
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := store.CreateVersionTable(ctx, tx); err != nil {
+		return fmt.Errorf("adopt version %s: %w", version.String, err)
+	}
+	// goose cannot tell whether its table exists on SQLite. It looks for the
+	// row of version 0 that it writes when it creates the table, and would
+	// fail on a table without it.
+	if err := store.Insert(ctx, tx, database.InsertRequest{Version: 0}); err != nil {
+		return fmt.Errorf("adopt version %s: %w", version.String, err)
+	}
+	for v := int64(1); v <= int64(applied); v++ {
+		if err := store.Insert(ctx, tx, database.InsertRequest{Version: v}); err != nil {
+			return fmt.Errorf("adopt version %s: %w", version.String, err)
+		}
+	}
+	// goose's table is the only record of the schema from now on.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE key='schema_version'`); err != nil {
+		return fmt.Errorf("remove schema_version: %w", err)
+	}
+	return tx.Commit()
+}
+
+// dropLegacyTables removes every table an index made before goose can have.
+// Order matters: drop the virtual tables and the tables that reference chunk
+// rowids first. IF EXISTS keeps this a no-op on a fresh file.
+func dropLegacyTables(conn *sql.DB) error {
 	for _, t := range []string{"chunk_terms", "chunk_vectors", "chunks", "conversations", "indexed_at", "sessions", "meta"} {
 		if _, err := conn.Exec(`DROP TABLE IF EXISTS ` + t); err != nil {
 			return fmt.Errorf("drop %s: %w", t, err)

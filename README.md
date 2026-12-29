@@ -48,9 +48,10 @@ re-indexed, plus sessions that were renamed in crush, which does not move
 Quitting while the index is being built keeps what was built so far, so the next
 start continues from there.
 
-To rebuild the index from scratch, simply delete the `.afterglow.idx` file. The index
-format has a version (currently 5); when a new release changes it, the old index
-is dropped and rebuilt automatically on the next start.
+The schema of the index is managed with [goose](https://github.com/pressly/goose), run as a
+library on every start. When a new release changes the schema, the change is applied to the
+existing index and the stored conversations are kept. To rebuild the index from scratch anyway,
+simply delete the `.afterglow.idx` file.
 
 ### Companion tools
 

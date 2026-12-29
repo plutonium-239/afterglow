@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -406,25 +407,219 @@ func TestBuildCancels(t *testing.T) {
 	}
 }
 
-func TestOpenMigratesOldSchema(t *testing.T) {
+// legacyV3Schema is the index schema the first commit made.
+const legacyV3Schema = `
+CREATE TABLE IF NOT EXISTS meta (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+	id                 TEXT PRIMARY KEY,
+	title              TEXT NOT NULL,
+	parent_session_id  TEXT NOT NULL DEFAULT '',
+	message_count      INTEGER NOT NULL DEFAULT 0,
+	prompt_tokens      INTEGER NOT NULL DEFAULT 0,
+	completion_tokens  INTEGER NOT NULL DEFAULT 0,
+	cost               REAL NOT NULL DEFAULT 0.0,
+	created_at         INTEGER NOT NULL,
+	updated_at         INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS indexed_at (
+	session_id  TEXT PRIMARY KEY,
+	indexed_at  INTEGER NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS conversations USING fts5(
+	session_id     UNINDEXED,
+	title,
+	body,
+	written_files,
+	read_files,
+	tokenize = 'porter trigram'
+);
+`
+
+// legacyV4Schema is the schema of the semantic search commit.
+const legacyV4Schema = legacyV3Schema + `
+CREATE TABLE IF NOT EXISTS chunks (
+	rowid      INTEGER PRIMARY KEY,
+	session_id TEXT NOT NULL,
+	ordinal    INTEGER NOT NULL,
+	text       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chunks_by_session ON chunks(session_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunk_vectors USING vec0(
+	embedding float[256] distance_metric=cosine
+);
+CREATE TABLE IF NOT EXISTS chunk_terms (
+	term   INTEGER NOT NULL,
+	chunk  INTEGER NOT NULL,
+	weight REAL NOT NULL,
+	PRIMARY KEY(term, chunk)
+) WITHOUT ROWID;
+`
+
+// writeLegacyIndex makes an index file the way the binary before goose did at
+// the given version, with one session stored.
+func writeLegacyIndex(t *testing.T, version string) string {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "old.afterglow.idx")
-	old := writeTestSource(t, path, nil)
-	if _, err := old.Exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := old.Exec(`INSERT INTO meta VALUES ('schema_version', '3')`); err != nil {
-		t.Fatal(err)
-	}
-	old.Close()
-	idx, err := Open(path)
+	db, err := sql.Open("sqlite", "file:"+path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer idx.Close()
-	var version string
-	if err := idx.conn.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil || version != fmt.Sprint(schemaVersion) {
-		t.Errorf("stored schema version %q, %v; want %d", version, err, schemaVersion)
+	t.Cleanup(func() { db.Close() })
+	schema := legacyV3Schema
+	switch version {
+	case "3":
+	case "4":
+		schema = legacyV4Schema
+	case "5":
+		schema = legacyV4Schema + `
+ALTER TABLE sessions ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0;
+DROP TABLE indexed_at;
+`
 	}
+	for _, s := range []string{
+		schema,
+		`INSERT INTO meta VALUES ('schema_version', '` + version + `')`,
+		`INSERT INTO meta VALUES ('last_indexed_at', '7')`,
+		`INSERT INTO sessions (id,title,created_at,updated_at) VALUES ('old','kept',1,1)`,
+		`INSERT INTO conversations(session_id,title,body,written_files,read_files) VALUES ('old','kept','legacy body','','')`,
+	} {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+	if version == "3" || version == "4" {
+		if _, err := db.Exec(`INSERT INTO indexed_at VALUES ('old', 7)`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The old binary closes the file before the new one opens it.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// schemaOf lists every table of a database with its columns.
+func schemaOf(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		cols, err := db.Query(`SELECT name FROM pragma_table_info('` + name + `')`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for cols.Next() {
+			var col string
+			if err := cols.Scan(&col); err != nil {
+				t.Fatal(err)
+			}
+			names = append(names, col)
+		}
+		cols.Close()
+		out = append(out, name+": "+strings.Join(names, ","))
+	}
+	rows.Close()
+	return strings.Join(out, "\n")
+}
+
+func TestOpenMigratesOldSchema(t *testing.T) {
+	fresh := openTestIndex(t)
+	want := schemaOf(t, fresh.conn)
+	var wantRows int64
+	if err := fresh.conn.QueryRow(`SELECT count(*) FROM goose_db_version`).Scan(&wantRows); err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"3", "4", "5"} {
+		t.Run("version "+version, func(t *testing.T) {
+			idx, err := Open(writeLegacyIndex(t, version))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer idx.Close()
+			if got := schemaOf(t, idx.conn); got != want {
+				t.Errorf("schema after migration differs from a fresh index:\n%s", cmpSchema(got, want))
+			}
+			var rows, version int64
+			if err := idx.conn.QueryRow(`SELECT count(*), max(version_id) FROM goose_db_version`).Scan(&rows, &version); err != nil {
+				t.Fatal(err)
+			}
+			if wantRows != rows || version != 3 {
+				t.Errorf("goose has %d rows up to version %d; want %d and 3", rows, version, wantRows)
+			}
+			// The stored session and the settings of the index are kept.
+			res, err := idx.Search("legacy", 10)
+			if err != nil || len(res) != 1 || res[0].SessionID != "old" {
+				t.Fatalf("search after migration gave %d results, err %v; want the old session", len(res), err)
+			}
+			if last, err := idx.LastIndexedAt(); err != nil || last != 7 {
+				t.Errorf("last_indexed_at is %d, err %v; want 7", last, err)
+			}
+			var stale int
+			if err := idx.conn.QueryRow(`SELECT count(*) FROM meta WHERE key='schema_version'`).Scan(&stale); err != nil || stale != 0 {
+				t.Errorf("schema_version is still in meta (%d rows, err %v)", stale, err)
+			}
+			// A build continues on the migrated index.
+			src, _ := openTestCrushDB(t, testSource{id: "new", texts: []string{"a fresh text"}, updatedAt: 8})
+			idx.SetEmbedder(fakeEmbedder())
+			if n, err := idx.Build(context.Background(), src); err != nil || n != 1 {
+				t.Fatalf("build indexed %d sessions, err %v; want 1, nil", n, err)
+			}
+			if chunks := countRows(t, idx, "chunks"); chunks == 0 {
+				t.Error("no chunks after a build with an embedder")
+			}
+		})
+	}
+}
+
+func TestOpenDropsUnknownOldSchema(t *testing.T) {
+	fresh := openTestIndex(t)
+	want := schemaOf(t, fresh.conn)
+	for _, version := range []string{"1", "2", ""} {
+		t.Run("version "+version, func(t *testing.T) {
+			idx, err := Open(writeLegacyIndex(t, version))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer idx.Close()
+			if got := schemaOf(t, idx.conn); got != want {
+				t.Errorf("schema after rebuild differs from a fresh index:\n%s", cmpSchema(got, want))
+			}
+			var sessions int64
+			if err := idx.conn.QueryRow(`SELECT count(*) FROM sessions`).Scan(&sessions); err != nil || sessions != 0 {
+				t.Errorf("sessions has %d rows, err %v; want 0", sessions, err)
+			}
+		})
+	}
+}
+
+// cmpSchema prints the tables that differ between two outputs of schemaOf.
+func cmpSchema(got, want string) string {
+	g := strings.Split(got, "\n")
+	w := strings.Split(want, "\n")
+	var out []string
+	for _, l := range g {
+		if !slices.Contains(w, l) {
+			out = append(out, "- "+l)
+		}
+	}
+	for _, l := range w {
+		if !slices.Contains(g, l) {
+			out = append(out, "+ "+l)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func TestBuildKeepsDeletedSessionsOutOfTheWay(t *testing.T) {
