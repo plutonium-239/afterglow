@@ -75,28 +75,30 @@ The keys depend on where the focus is. The help line at the bottom always shows 
 
 **In the search box** (after `/`, or after typing a letter anywhere in the search pane):
 
-| Key       | Action                         |
-|-----------|--------------------------------|
-| type      | Search (debounced)             |
-| `↑` / `↓` | Move the selection             |
-| `Enter`   | Open the selected conversation |
-| `Esc`     | Leave the search box           |
-| `Tab`     | Go to the open conversation    |
-| `Ctrl-C`  | Quit                           |
+| Key                 | Action                            |
+|---------------------|-----------------------------------|
+| type                | Search (debounced)                |
+| `↑` / `↓`           | Move the selection                |
+| `Ctrl-↑` / `Ctrl-↓` | Move the selection by half a page |
+| `Enter`             | Open the selected conversation    |
+| `Esc`               | Leave the search box              |
+| `Tab`               | Go to the open conversation       |
+| `Ctrl-C`            | Quit                              |
 
 **In the search pane, outside the search box** (after one `Esc`):
 
-| Key           | Action                                                          |
-|---------------|-----------------------------------------------------------------|
-| `/`           | Focus the search box                                            |
-| any letter    | Focus the search box and type it                                |
-| `↑` / `↓`     | Move the selection                                              |
-| `Enter`       | Open the selected conversation                                  |
-| `y`           | Copy the session id to the clipboard                            |
-| `Ctrl-O`      | Open the current session in `crush`                             |
-| `Tab`         | Focus the open conversation                                     |
-| `Backspace`   | Close the conversation, or focus the search box if none is open |
-| `q`, `Ctrl-C` | Quit                                                            |
+| Key                 | Action                                                          |
+|---------------------|-----------------------------------------------------------------|
+| `/`                 | Focus the search box                                            |
+| any letter          | Focus the search box and type it                                |
+| `↑` / `↓`           | Move the selection                                              |
+| `Ctrl-↑` / `Ctrl-↓` | Move the selection by half a page                               |
+| `Enter`             | Open the selected conversation                                  |
+| `y`                 | Copy the session id to the clipboard                            |
+| `Ctrl-O`            | Open the current session in `crush`                             |
+| `Tab`               | Focus the open conversation                                     |
+| `Backspace`         | Close the conversation, or focus the search box if none is open |
+| `q`, `Ctrl-C`       | Quit                                                            |
 
 **In the conversation pane** (after `Enter` on a result or `Tab`):
 
@@ -112,7 +114,7 @@ The keys go to the `moor` pager that is built into afterglow, which handles scro
 
 ### Mouse
 
-- **Scroll wheel** scrolls whichever pane is under the cursor (results on the left, conversation on the right).
+- **Scroll wheel** moves the selection to the next or previous result when the cursor is on the results pane, and scrolls the conversation when it is on the conversation pane.
 - **Left-click** a result to open it in the conversation pane; click the search box to focus it; click the conversation pane to focus scrolling there.
 - **Right-click** a result (or the open conversation) to resume that session in an external `crush` process (same as `Ctrl-O`).
 

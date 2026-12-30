@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 ### Fixed
 
+- The scroll wheel and `Ctrl-↑` / `Ctrl-↓` move the selection in the result list, instead of scrolling the list past it.
+
 ## v0.2.1 - 2026-12-30
 
 ### Added

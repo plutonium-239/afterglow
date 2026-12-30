@@ -121,7 +121,6 @@ type Model struct {
 	selected   int
 	itemStride int // rows per result item (rendered lines + 1 separator)
 	resultsVP  viewport.Model
-	needScroll bool
 
 	// debounced search
 	pending   string // query typed but not yet executed
@@ -577,10 +576,10 @@ func (m Model) updateBrowse(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m.openDetail(m.results[m.selected].SessionID)
 			}
 		case "ctrl+down":
-			m.resultsVP.HalfViewDown()
+			m.moveSelection(m.halfPage())
 			return m, nil
 		case "ctrl+up":
-			m.resultsVP.HalfViewUp()
+			m.moveSelection(-m.halfPage())
 			return m, nil
 		}
 	}
@@ -674,7 +673,7 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			default:
 			}
 		} else {
-			m.resultsVP.LineUp(3)
+			m.moveSelection(-1)
 		}
 		return m, nil
 	case msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonWheelDown:
@@ -684,7 +683,7 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			default:
 			}
 		} else {
-			m.resultsVP.LineDown(3)
+			m.moveSelection(1)
 		}
 		return m, nil
 	}
@@ -712,7 +711,6 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.selected = idx
-		m.needScroll = true
 		m.rebuildResultsView()
 		return m.openDetail(m.results[idx].SessionID)
 	}
@@ -1092,10 +1090,7 @@ func (m *Model) rebuildResultsView() {
 		b.WriteString("\n")
 	}
 	m.resultsVP.SetContent(b.String())
-	if m.needScroll {
-		m.scrollToSelection()
-		m.needScroll = false
-	}
+	m.scrollToSelection()
 }
 
 func (m *Model) scrollToSelection() {
@@ -1124,8 +1119,17 @@ func (m *Model) moveSelection(delta int) {
 	if m.selected >= len(m.results) {
 		m.selected = len(m.results) - 1
 	}
-	m.needScroll = true
+	// The selection is the only scroll position: the view can never be away
+	// from it, so every rebuild keeps it on screen.
 	m.rebuildResultsView()
+}
+
+// halfPage is how many results ctrl+up/ctrl+down move, half a viewport.
+func (m Model) halfPage() int {
+	if m.itemStride == 0 {
+		return 1
+	}
+	return max(1, m.resultsVP.Height/m.itemStride/2)
 }
 
 // runSearch executes the search (or recent-list when empty) immediately.
@@ -1186,7 +1190,6 @@ func (m *Model) runSearch() {
 	if m.selected < 0 {
 		m.selected = 0
 	}
-	m.needScroll = true
 }
 
 // --- result rendering -----------------------------------------------------
@@ -1685,6 +1688,7 @@ func (m Model) footer() string {
 			keyHint("type", "search"),
 			keyHint("enter", "open"),
 			keyHint("↑↓", "move"),
+			keyHint("ctrl+↑↓", "move half page"),
 			keyHint("esc", "leave search box"),
 		}
 		if m.detailOpen {
@@ -1695,6 +1699,7 @@ func (m Model) footer() string {
 		parts = []string{
 			keyHint("/", "search"),
 			keyHint("↑↓", "move"),
+			keyHint("ctrl+↑↓", "move half page"),
 			keyHint("enter", "open"),
 			keyHint("y", "copy id"),
 			keyHint("ctrl+o", "open in crush"),
