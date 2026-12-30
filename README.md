@@ -1,6 +1,10 @@
+![logo](logo.svg)
+
 # afterglow
 
-A terminal UI for searching conversations stored in a [`charmbracelet/crush`](https://github.com/charmbracelet/crush) database (`crush.db`). It parses the crush database, builds a full-text search index over your conversations, and lets you search them by message text and the files that were written/edited. Every search also looks at the **meaning** of what you typed, so a conversation turns up even when it shares no word with your query.
+A TUI for remembering your conversations with [`charmbracelet/crush`](https://github.com/charmbracelet/crush). 
+
+It parses the crush database (`crush.db`), builds a full-text search index over your conversations, and lets you search them by message text and the files that were written/edited. Every search also looks at the **meaning** of what you typed, so a conversation turns up even when it shares no word with your query.
 
 The source `crush.db` is opened **read-only** and is never modified. A sidecar FTS5 index is written next to it (`<name>.afterglow.idx`).
 
