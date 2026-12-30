@@ -65,7 +65,7 @@ jobs:
         if: steps.which.outputs.tag != '' && github.event_name == 'workflow_dispatch'
         run: |
           git show origin/main:.goreleaser.yml > "$RUNNER_TEMP/goreleaser.yml"
-          echo "config=$RUNNER_TEMP/goreleaser.yml" >> "$GITHUB_OUTPUT"
+          echo "config=--config=$RUNNER_TEMP/goreleaser.yml" >> "$GITHUB_OUTPUT"
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
