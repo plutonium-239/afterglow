@@ -1,0 +1,38 @@
+version: 2
+
+release:
+  mode: append
+
+  draft: true
+  replace_existing_draft: false
+  use_existing_draft: true
+
+  header: "{{ .Env.CHANGELOG_EXTRACTED }}"
+
+  footer: >-
+    [[**CHANGELOG.md**]](https://github.com/plutonium-239/afterglow/blob/main/CHANGELOG.md)
+    {{ if .PreviousTag }}[[**Commits since {{.PreviousTag}}**]](https://github.com/plutonium-239/afterglow/compare/{{.PreviousTag}}...{{.Tag}}){{ end }}
+
+# We have a CHANGELOG.md which is the (manually written) source of truth.
+# The section of the release is extracted in the workflow and put into the header.
+changelog:
+  disable: true
+
+builds:
+  - binary: afterglow
+    env:
+      - CGO_ENABLED=0
+    ldflags: -s -w -X main.Version={{.Version}} -X main.Commit={{.Commit}} -X main.BuildDate={{.Date}}
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]

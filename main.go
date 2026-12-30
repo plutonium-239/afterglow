@@ -3,7 +3,7 @@
 //
 //	Usage:
 //
-//	afterglow [--show-deleted] [path/to/crush.db]
+//	afterglow [--show-deleted] [--version] [path/to/crush.db]
 //
 // If no path is given it defaults to .crush/crush.db (relative to the current
 // directory). A sidecar full-text index is written next to the source database
@@ -24,6 +24,14 @@ import (
 	"afterglow/internal/crushdb"
 	"afterglow/internal/index"
 	"afterglow/internal/tui"
+)
+
+// Version, Commit and BuildDate are filled in at build time by GoReleaser;
+// a plain "go build" leaves them empty.
+var (
+	Version   = ""
+	Commit    = ""
+	BuildDate = ""
 )
 
 func main() {
@@ -77,12 +85,15 @@ func parseArgs(args []string) (dbPath string, showDeleted bool) {
 		switch arg {
 		case "--show-deleted":
 			showDeleted = true
+		case "-v", "--version":
+			fmt.Printf("afterglow version %s\nCommit: %s\nBuilt: %s\n", Version, Commit, BuildDate)
+			os.Exit(0)
 		case "-h", "--help":
-			fmt.Fprintln(os.Stderr, "usage: afterglow [--show-deleted] [path/to/crush.db]")
+			fmt.Fprintln(os.Stderr, "usage: afterglow [--show-deleted] [--version] [path/to/crush.db]")
 			os.Exit(0)
 		default:
 			if strings.HasPrefix(arg, "-") {
-				fail("unknown flag %q; usage: afterglow [--show-deleted] [path/to/crush.db]", arg)
+				fail("unknown flag %q; usage: afterglow [--show-deleted] [--version] [path/to/crush.db]", arg)
 			}
 			dbPath = arg
 		}

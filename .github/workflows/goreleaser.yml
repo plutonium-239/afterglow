@@ -1,0 +1,75 @@
+name: goreleaser
+
+on:
+  push:
+    tags:
+      - "*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and release. Leave empty for a snapshot build of the branch."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  goreleaser:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Which tag
+        id: which
+        env:
+          TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+        run: echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Changelog from main
+        if: steps.which.outputs.tag != ''
+        run: |
+          mkdir .release-notes
+          git show origin/main:CHANGELOG.md > .release-notes/CHANGELOG.md
+
+      - name: Extract changelog
+        id: extract-changelog
+        if: steps.which.outputs.tag != ''
+        uses: sean0x42/markdown-extract@v2
+        with:
+          file: ${{ github.workspace }}/.release-notes/CHANGELOG.md
+          pattern: "^##\\s*${{ steps.which.outputs.tag }}\\b"
+
+      - name: Remove the temporary changelog copy
+        if: steps.which.outputs.tag != ''
+        run: rm -r .release-notes
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: ${{ steps.which.outputs.tag != '' && 'release --clean' || 'release --snapshot --clean' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHANGELOG_EXTRACTED: ${{ steps.extract-changelog.outputs.markdown }}
+
+      - name: Upload snapshot
+        if: steps.which.outputs.tag == ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: afterglow-snapshot-${{ github.ref_name }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*_checksums.txt
+          if-no-files-found: error
