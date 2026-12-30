@@ -44,21 +44,35 @@ jobs:
       - name: Extract changelog
         id: extract-changelog
         if: steps.which.outputs.tag != ''
-        uses: sean0x42/markdown-extract@v2
-        with:
-          file: ${{ github.workspace }}/.release-notes/CHANGELOG.md
-          pattern: "^##\\s*${{ steps.which.outputs.tag }}\\b"
+        env:
+          TAG: ${{ steps.which.outputs.tag }}
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/markdown-extract" \
+            https://github.com/plutonium-239/markdown-extract/releases/download/v2.1.1/markdown-extract
+          chmod +x "$RUNNER_TEMP/markdown-extract"
+          {
+            echo "markdown<<EOF"
+            "$RUNNER_TEMP/markdown-extract" "^${TAG}\b" .release-notes/CHANGELOG.md
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
 
       - name: Remove the temporary changelog copy
         if: steps.which.outputs.tag != ''
         run: rm -r .release-notes
+
+      - name: GoReleaser config from main
+        id: goreleaser-config
+        if: steps.which.outputs.tag != '' && github.event_name == 'workflow_dispatch'
+        run: |
+          git show origin/main:.goreleaser.yml > "$RUNNER_TEMP/goreleaser.yml"
+          echo "config=$RUNNER_TEMP/goreleaser.yml" >> "$GITHUB_OUTPUT"
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
           distribution: goreleaser
           version: "~> v2"
-          args: ${{ steps.which.outputs.tag != '' && 'release --clean' || 'release --snapshot --clean' }}
+          args: ${{ steps.which.outputs.tag != '' && 'release --clean' || 'release --snapshot --clean' }} ${{ steps.goreleaser-config.outputs.config }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHANGELOG_EXTRACTED: ${{ steps.extract-changelog.outputs.markdown }}
