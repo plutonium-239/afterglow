@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"strings"
 	"sync"
 
 	"github.com/charmbracelet/lipgloss"
@@ -110,4 +111,14 @@ func bannerFor(height, width int, detailOpen bool) (banner, bool) {
 
 func fits(b banner, width int) bool {
 	return width >= b.width+2
+}
+
+// BannerText is the banner for output outside the TUI, such as --version: the
+// full banner when the width has room for it, else the compact one, else the
+// plain title.
+func BannerText(width int) string {
+	if b, ok := bannerFor(bannerSmallHeight, width, false); ok {
+		return strings.Join(b.lines, "\n")
+	}
+	return styleAppTitle.Render("afterglow")
 }

@@ -17,7 +17,7 @@ go build -trimpath -ldflags="-s -w" -o afterglow .
 ```
 
 Releases are built by GoReleaser from `.goreleaser.yml` for Linux, macOS and Windows (all x64 and arm64); see [`CHANGELOG.md`](CHANGELOG.md) for the changes of each release. 
-`./afterglow --version` prints the version, the commit and the build date.
+`./afterglow --version` prints the banner, the version, the commit and the build date. `-h` and `--help` print the banner and the usage.
 
 Go 1.27 or newer is required (the embedding models run on GoMLX). No CGO is required (`modernc.org/sqlite` is a pure-Go SQLite with FTS5 enabled by default). The ASCII title banner is rendered with the [`bit`](https://github.com/paulilaaso/bit) ansifonts library: the `kubasta` font, 2-pixel character spacing, a pink→blue gradient, a 1-pixel shadow at full scale, and an automatic 0.5× scale on short terminals (no shadow at that scale). On terminals too narrow or short for the banner it falls back to a compact styled title.
 

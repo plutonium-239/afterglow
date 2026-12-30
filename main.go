@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/term"
 
 	"afterglow/internal/crushdb"
 	"afterglow/internal/index"
@@ -86,10 +87,10 @@ func parseArgs(args []string) (dbPath string, showDeleted bool) {
 		case "--show-deleted":
 			showDeleted = true
 		case "-v", "--version":
-			fmt.Printf("afterglow version %s\nCommit: %s\nBuilt: %s\n", Version, Commit, BuildDate)
+			printWithBanner(os.Stdout, "afterglow version %s\nCommit: %s\nBuilt: %s", Version, Commit, BuildDate)
 			os.Exit(0)
 		case "-h", "--help":
-			fmt.Fprintln(os.Stderr, "usage: afterglow [--show-deleted] [--version] [path/to/crush.db]")
+			printWithBanner(os.Stderr, "usage: afterglow [--show-deleted] [--version] [path/to/crush.db]")
 			os.Exit(0)
 		default:
 			if strings.HasPrefix(arg, "-") {
@@ -99,6 +100,16 @@ func parseArgs(args []string) (dbPath string, showDeleted bool) {
 		}
 	}
 	return dbPath, showDeleted
+}
+
+func printWithBanner(out *os.File, format string, args ...any) {
+	width := 80
+	if w, _, err := term.GetSize(out.Fd()); err == nil {
+		width = w
+	}
+	fmt.Fprintln(out, tui.BannerText(width))
+	fmt.Fprintln(out)
+	fmt.Fprintf(out, format+"\n", args...)
 }
 
 // indexPathFor derives a sidecar index path from the source db path so the two
