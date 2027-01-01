@@ -555,10 +555,11 @@ func TestOpenMigratesOldSchema(t *testing.T) {
 			if err := idx.conn.QueryRow(`SELECT count(*), max(version_id) FROM goose_db_version`).Scan(&rows, &version); err != nil {
 				t.Fatal(err)
 			}
-			if wantRows != rows || version != 3 {
-				t.Errorf("goose has %d rows up to version %d; want %d and 3", rows, version, wantRows)
+			if wantRows != rows || version != 4 {
+				t.Errorf("goose has %d rows up to version %d; want %d and 4", rows, version, wantRows)
 			}
-			// The stored session and the settings of the index are kept.
+			// The stored session and the settings of the index are kept. Migration 4
+			// only adds a column, so nothing is indexed or encoded again.
 			res, err := idx.Search("legacy", 10)
 			if err != nil || len(res) != 1 || res[0].SessionID != "old" {
 				t.Fatalf("search after migration gave %d results, err %v; want the old session", len(res), err)
@@ -570,11 +571,15 @@ func TestOpenMigratesOldSchema(t *testing.T) {
 			if err := idx.conn.QueryRow(`SELECT count(*) FROM meta WHERE key='schema_version'`).Scan(&stale); err != nil || stale != 0 {
 				t.Errorf("schema_version is still in meta (%d rows, err %v)", stale, err)
 			}
-			// A build continues on the migrated index.
+			// A build continues on the migrated index and stores the kind of the
+			// session it indexes.
 			src, _ := openTestCrushDB(t, testSource{id: "new", texts: []string{"a fresh text"}, updatedAt: 8})
 			idx.SetEmbedder(fakeEmbedder())
 			if n, err := idx.Build(context.Background(), src); err != nil || n != 1 {
 				t.Fatalf("build indexed %d sessions, err %v; want 1, nil", n, err)
+			}
+			if res, err := idx.Search("fresh", 10); err != nil || len(res) != 1 || res[0].Kind != "" {
+				t.Errorf("search after the build: %+v, %v; want new with no kind", res, err)
 			}
 			if chunks := countRows(t, idx, "chunks"); chunks == 0 {
 				t.Error("no chunks after a build with an embedder")

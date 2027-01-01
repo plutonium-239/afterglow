@@ -87,6 +87,7 @@ func (i *Index) SearchBlended(query string, limit int) ([]Result, error) {
 			r.WrittenFilesSnippet = keyword[n].WrittenFilesSnippet
 			r.ReadFilesSnippet = keyword[n].ReadFilesSnippet
 			r.Deleted = keyword[n].Deleted
+			r.Kind = keyword[n].Kind
 		} else {
 			newIDs = append(newIDs, f.SessionID)
 		}
@@ -104,6 +105,7 @@ func (i *Index) SearchBlended(query string, limit int) ([]Result, error) {
 				out[n].CreatedAt = m.CreatedAt
 				out[n].UpdatedAt = m.UpdatedAt
 				out[n].Deleted = m.Deleted
+				out[n].Kind = m.Kind
 			}
 		}
 	}
@@ -218,7 +220,7 @@ func (i *Index) sessionRows(ids []string) (map[string]Result, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	q := `SELECT id, COALESCE(title,''), COALESCE(message_count,0), COALESCE(created_at,0), COALESCE(updated_at,0), deleted
+	q := `SELECT id, COALESCE(title,''), COALESCE(message_count,0), COALESCE(created_at,0), COALESCE(updated_at,0), deleted, kind
 		FROM sessions WHERE id IN (` + strings.Repeat("?,", len(ids)-1) + `?)`
 	args := make([]any, len(ids))
 	for n, id := range ids {
@@ -232,7 +234,7 @@ func (i *Index) sessionRows(ids []string) (map[string]Result, error) {
 	out := map[string]Result{}
 	for rows.Next() {
 		var r Result
-		if err := rows.Scan(&r.SessionID, &r.Title, &r.MessageCount, &r.CreatedAt, &r.UpdatedAt, &r.Deleted); err != nil {
+		if err := rows.Scan(&r.SessionID, &r.Title, &r.MessageCount, &r.CreatedAt, &r.UpdatedAt, &r.Deleted, &r.Kind); err != nil {
 			return nil, fmt.Errorf("scan session: %w", err)
 		}
 		out[r.SessionID] = r

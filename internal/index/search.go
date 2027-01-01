@@ -33,6 +33,10 @@ type Result struct {
 	// Deleted is true for a session that crush deleted, which only shows
 	// when deleted sessions are shown (Index.SetShowDeleted).
 	Deleted bool
+	// Kind is "" for a conversation the user started, KindSubagent for a
+	// session a subagent tool started and KindAgenticFetch for one that
+	// agentic_fetch started.
+	Kind string
 }
 
 // Search runs the user's free-text query against the conversations FTS5 table
@@ -53,12 +57,14 @@ func (i *Index) Search(query string, limit int) ([]Result, error) {
 		limit = 50
 	}
 
-	// Deleted sessions are left out unless they are shown. Done in SQL, so
-	// they do not use up places in the result set.
+	// Deleted sessions are left out unless they are shown, and so are the
+	// kinds the filter leaves out. Done in SQL, so they do not use up places in
+	// the result set.
 	visible := ""
 	if !i.showDeleted {
 		visible = " AND s.deleted = 0"
 	}
+	visible += i.kindFilter.condition("s")
 	q := `
 		SELECT
 			c.session_id,
@@ -70,7 +76,8 @@ func (i *Index) Search(query string, limit int) ([]Result, error) {
 			substring(snippet(conversations, 1, '«', '»', '…', 8), 1, 160) AS title_snip,
 			substring(replace(replace(c.written_files, char(10), ' '), char(13), ' '), 1, 200) AS wfiles_snip,
 			substring(replace(replace(c.read_files, char(10), ' '), char(13), ' '), 1, 200) AS rfiles_snip,
-			COALESCE(s.deleted, 0)
+			COALESCE(s.deleted, 0),
+			COALESCE(s.kind, '')
 		FROM conversations c
 		JOIN sessions s ON s.id = c.session_id
 		WHERE conversations MATCH ?` + visible + `
@@ -91,7 +98,7 @@ func (i *Index) Search(query string, limit int) ([]Result, error) {
 		if err := rows.Scan(&r.SessionID, &r.Title, &r.Score, &r.MessageCount,
 			&r.CreatedAt, &r.UpdatedAt,
 			&r.TitleSnippet,
-			&r.WrittenFilesSnippet, &r.ReadFilesSnippet, &r.Deleted); err != nil {
+			&r.WrittenFilesSnippet, &r.ReadFilesSnippet, &r.Deleted, &r.Kind); err != nil {
 			return nil, fmt.Errorf("scan result: %w", err)
 		}
 		out = append(out, r)
@@ -219,7 +226,7 @@ func FormatTime(sec int64) string {
 // gives the stable numbering of the conversations and includes the sessions
 // crush deleted, so the numbers of the others do not change. Otherwise they
 // come by updated_at descending, newest first, without the deleted ones unless
-// they are shown.
+// they are shown and without the kinds the filter leaves out.
 func (i *Index) ListSessions(oldest bool, limit int) ([]Result, error) {
 	if limit <= 0 {
 		limit = 100
@@ -227,11 +234,20 @@ func (i *Index) ListSessions(oldest bool, limit int) ([]Result, error) {
 	order, visible := "updated_at DESC", ""
 	if oldest {
 		order = "created_at ASC, id ASC"
-	} else if !i.showDeleted {
-		visible = " WHERE deleted = 0"
+	} else {
+		var where []string
+		if !i.showDeleted {
+			where = append(where, "deleted = 0")
+		}
+		if c := i.kindFilter.test(""); c != "" {
+			where = append(where, c)
+		}
+		if len(where) > 0 {
+			visible = " WHERE " + strings.Join(where, " AND ")
+		}
 	}
 	rows, err := i.conn.Query(`
-		SELECT id, title, message_count, created_at, updated_at, deleted
+		SELECT id, title, message_count, created_at, updated_at, deleted, kind
 		FROM sessions`+visible+`
 		ORDER BY `+order+`
 		LIMIT ?`, limit)
@@ -244,7 +260,7 @@ func (i *Index) ListSessions(oldest bool, limit int) ([]Result, error) {
 		var r Result
 		var deleted int
 		if err := rows.Scan(&r.SessionID, &r.Title, &r.MessageCount,
-			&r.CreatedAt, &r.UpdatedAt, &deleted); err != nil {
+			&r.CreatedAt, &r.UpdatedAt, &deleted, &r.Kind); err != nil {
 			return nil, fmt.Errorf("scan session: %w", err)
 		}
 		r.Deleted = deleted == 1

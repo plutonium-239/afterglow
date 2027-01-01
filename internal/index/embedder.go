@@ -78,13 +78,21 @@ func (i *Index) HasChunks() bool {
 	return i.conn.QueryRow(`SELECT 1 FROM chunks LIMIT 1`).Scan(new(int)) == nil
 }
 
-// liveChunks is the JOIN that keeps the chunks of deleted sessions out of a
-// query over chunks c, or "" when deleted sessions are shown.
+// liveChunks is the JOIN that keeps the chunks of deleted sessions and of
+// the kinds the filter leaves out of a query over chunks c, or "" when every
+// chunk passes.
 func (i *Index) liveChunks() string {
-	if i.showDeleted {
+	var keep []string
+	if !i.showDeleted {
+		keep = append(keep, "s.deleted = 0")
+	}
+	if t := i.kindFilter.test("s"); t != "" {
+		keep = append(keep, t)
+	}
+	if len(keep) == 0 {
 		return ""
 	}
-	return ` JOIN sessions s ON s.id = c.session_id AND s.deleted = 0`
+	return ` JOIN sessions s ON s.id = c.session_id AND ` + strings.Join(keep, " AND ")
 }
 
 // vectorBlob encodes v in the format vec0 reads: little-endian float32 values.

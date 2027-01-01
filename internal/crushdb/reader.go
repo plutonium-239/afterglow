@@ -108,6 +108,31 @@ func (d *DB) sessions(where string, args ...any) ([]Session, error) {
 	return out, rows.Err()
 }
 
+// ToolCallName returns the name of the tool call with the given id in the
+// messages of a session, or "" when it has no such tool call. crush starts a
+// subagent session with an id made of a message id, "$$" and the id of the tool
+// call, so the name says which tool made a session.
+func (d *DB) ToolCallName(sessionID, callID string) (string, error) {
+	if sessionID == "" || callID == "" {
+		return "", nil
+	}
+	var name sql.NullString
+	err := d.conn.QueryRow(`
+		SELECT json_extract(p.value, '$.data.name')
+		FROM messages m, json_each(m.parts) p
+		WHERE m.session_id = ?
+			AND json_extract(p.value, '$.type') = 'tool_call'
+			AND json_extract(p.value, '$.data.id') = ?
+		LIMIT 1`, sessionID, callID).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("query tool call: %w", err)
+	}
+	return name.String, nil
+}
+
 // SessionTitles returns the title of every session, by id.
 func (d *DB) SessionTitles() (map[string]string, error) {
 	rows, err := d.conn.Query(`SELECT id, title FROM sessions`)

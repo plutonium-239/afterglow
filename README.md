@@ -61,7 +61,9 @@ The two models are downloaded once from Hugging Face (about 18MB in total, pinne
 ### Reading the results
 
 - The status line at the top of the results says `semantic: on`, or `semantic: off` with the reason when the models are unavailable.
+- The status line says which state is on (`subagents: hidden` or `subagents: only`), and searches follow the same filter.
 - A `~` before the title marks a conversation that no keyword matched: only its meaning was close to the query. Its excerpt is the piece of the conversation that matched best.
+- A `subagent` or `agentic fetch` tag before the title marks a session that a subagent tool started, not you.
 - The percentage next to each result is its rank score as a share of the top result, 100% for the best one.
 - The excerpt under each result shows the words you searched for, taken from the part of the conversation where they sit closest together. afterglow builds it itself, so a very long conversation no longer slows a search down. (it turned out sqlite fts5 was very slow on this task)
 
@@ -81,6 +83,7 @@ The keys depend on where the focus is. The help line at the bottom always shows 
 | `↑` / `↓`           | Move the selection                |
 | `Ctrl-↑` / `Ctrl-↓` | Move the selection by half a page |
 | `Enter`             | Open the selected conversation    |
+| `Ctrl-S`            | Filter subagent sessions          |
 | `Esc`               | Leave the search box              |
 | `Tab`               | Go to the open conversation       |
 | `Ctrl-C`            | Quit                              |
@@ -96,6 +99,7 @@ The keys depend on where the focus is. The help line at the bottom always shows 
 | `Enter`             | Open the selected conversation                                  |
 | `y`                 | Copy the session id to the clipboard                            |
 | `Ctrl-O`            | Open the current session in `crush`                             |
+| `Ctrl-S`            | Filter subagent sessions                                        |
 | `Tab`               | Focus the open conversation                                     |
 | `Backspace`         | Close the conversation, or focus the search box if none is open |
 | `q`, `Ctrl-C`       | Quit                                                            |
@@ -109,6 +113,7 @@ The keys go to the `moor` pager that is built into afterglow, which handles scro
 | `q`, `Esc` | Close the conversation and return to the search pane |
 | `Ctrl-Y`   | Copy the session id to the clipboard                 |
 | `Ctrl-O`   | Open the current session in `crush`                  |
+| `Ctrl-S`   | Filter subagent sessions                             |
 | `Tab`      | Back to the search box                               |
 | `Ctrl-C`   | Quit                                                 |
 

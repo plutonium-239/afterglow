@@ -74,7 +74,6 @@ var (
 	styleDim      = lipgloss.NewStyle().Foreground(colDim)
 	styleDimmer   = lipgloss.NewStyle().Foreground(colDimmer)
 	styleTitle    = lipgloss.NewStyle().Foreground(colFg).Bold(true)
-	styleTitleHi  = lipgloss.NewStyle().Foreground(colFg).Bold(true)
 	styleMeta     = lipgloss.NewStyle().Foreground(colDim)
 	styleScore    = lipgloss.NewStyle().Foreground(colOrange).Faint(true)
 	styleRank     = lipgloss.NewStyle().Foreground(lipgloss.Color("#9a93b0")).Bold(true)
@@ -82,14 +81,16 @@ var (
 	styleBar      = lipgloss.NewStyle().Foreground(colAccent2)
 	styleMatch    = lipgloss.NewStyle().Foreground(colYellow).Bold(true)
 	styleCounter  = lipgloss.NewStyle().Foreground(colCyan)
-	styleSearch   = lipgloss.NewStyle().Border(lipgloss.NormalBorder(), false, false, true, false).
-			BorderForeground(paneBorder)
+	styleSearch   = lipgloss.NewStyle().Border(lipgloss.NormalBorder(), false, false, true, false).BorderForeground(paneBorder)
 	stylePrompt   = lipgloss.NewStyle().Foreground(colAccent).Bold(true)
 	styleHint     = lipgloss.NewStyle().Foreground(colDim)
 	styleHintKey  = lipgloss.NewStyle().Foreground(colPurple).Bold(true)
 	stylePill     = lipgloss.NewStyle().Foreground(colFg).Background(lipgloss.Color("#2c2740"))
-	styleTreeConn = lipgloss.NewStyle().Foreground(colDimmer)
-	styleTreePath = lipgloss.NewStyle().Foreground(colAccent2)
+	// The two kind tags have one space of padding on each side inside their text, so the background of the style covers it.
+	styleTagSubagent = lipgloss.NewStyle().Foreground(lipgloss.Color("#c4b5fd")).Background(lipgloss.Color("#3d2f7a"))
+	styleTagFetch    = lipgloss.NewStyle().Foreground(lipgloss.Color("#9ae6ff")).Background(lipgloss.Color("#1f4d5a"))
+	styleTreeConn    = lipgloss.NewStyle().Foreground(colDimmer)
+	styleTreePath    = lipgloss.NewStyle().Foreground(colAccent2)
 )
 
 // Model is the root bubbletea model.
@@ -161,6 +162,9 @@ type Model struct {
 	loadingStatus string
 	// blended is true when the current results carry fused scores.
 	blended bool
+	// kindFilter is the state of the ctrl+s filter. It starts with every kind
+	// shown and the index is told about it by cycleKindFilter.
+	kindFilter index.KindFilter
 
 	// sessionIndex maps session_id → stable 1-based position in the full
 	// (unfiltered) conversation list, so search results can display their
@@ -503,6 +507,8 @@ func (m Model) updateBrowse(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			case "ctrl+y":
 				return m.copySessionID()
+			case "ctrl+s":
+				return m.cycleKindFilter(), nil
 			case "tab":
 				m.focus = focusSearch
 				m.input.Focus()
@@ -548,6 +554,8 @@ func (m Model) updateBrowse(msg tea.Msg) (tea.Model, tea.Cmd) {
 				break
 			}
 			return m.copySessionID()
+		case "ctrl+s":
+			return m.cycleKindFilter(), nil
 		}
 	}
 
@@ -1132,6 +1140,23 @@ func (m Model) halfPage() int {
 	return max(1, m.resultsVP.Height/m.itemStride/2)
 }
 
+// kindFilterNames is what the status line says about each state of the kind
+// filter, or "" when every kind is shown.
+var kindFilterNames = [...]string{index.KindAll: "", index.KindTopLevel: "subagents: hidden", index.KindSubagents: "subagents: only"}
+
+// cycleKindFilter moves the kind filter to its next state: every session, then
+// the ones the user started, then the ones subagent tools started. The list
+// and the conversation count follow at once.
+func (m Model) cycleKindFilter() Model {
+	m.kindFilter = (m.kindFilter + 1) % index.KindFilter(len(kindFilterNames))
+	m.idx.SetKindFilter(m.kindFilter)
+	m.sessionCountVal, _ = m.idx.Stats()
+	m.sessionCountValid = true
+	m.runSearch()
+	m.rebuildResultsView()
+	return m
+}
+
 // runSearch executes the search (or recent-list when empty) immediately.
 func (m *Model) runSearch() {
 	q := strings.TrimSpace(m.input.Value())
@@ -1265,19 +1290,30 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 	// Only the semantic legs found this conversation when it has a fused
 	// score but no keyword score. Its title is marked so that it can be told
 	// from keyword hits.
-	marker, markerPlain := "", ""
+	markerPlain := ""
 	if r.FusedScore > 0 && r.Score == 0 {
-		marker, markerPlain = styleDimmer.Render("~ "), "~ "
+		markerPlain = "~ "
 	}
+	// Score color: red→green based on relative score.
+	scoreStyleDyn := lipgloss.NewStyle().Foreground(scoreColor(score, maxScore)).Faint(true)
 
+	// The lines of a result are described once, as pieces of text with a style,
+	// and renderSegs draws them for a selected or an unselected row. The first
+	// line is the rank, the kind tag, the marker and the title.
+	line1 := []seg{{rank, styleRank, nil}, {"  ", lipgloss.Style{}, nil}}
+	if tag, ok := kindTag(r.Kind); ok {
+		line1 = append(line1, tag, seg{" ", lipgloss.Style{}, nil})
+	}
+	line1 = append(line1, seg{markerPlain, styleDimmer, nil})
 	// When not truncating (no conversation selected), use the full title.
 	titleTrunc := title
 	if truncate {
-		titleTrunc = truncateText(title, width-len(rank)-len(scoreStr)-6-len(markerPlain))
+		titleTrunc = truncateText(title, width-lineWidth(line1)-len(scoreStr)-6)
 	}
-	// Compute the file-snippet path once; the plain (selected) and styled
-	// (non-selected) branches only differ in truncation width, so we reuse
-	// the same cleaned+relativized string instead of recomputing it.
+	line1 = append(line1, seg{titleTrunc, styleTitle, nil})
+	if scoreStr != "" {
+		line1 = append(line1, seg{"  " + scoreStr, scoreStyleDyn, nil})
+	}
 	fileSnipPath := ""
 	fileSnipIcon := ""
 	if r.WrittenFilesSnippet != "" {
@@ -1287,145 +1323,200 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 		fileSnipPath = relativePaths(cleanSnippet(r.ReadFilesSnippet))
 		fileSnipIcon = "□ "
 	}
-	fileSnip := ""
-	if fileSnipPath != "" {
-		fs := fileSnipPath
-		if truncate {
-			fs = truncateText(fs, width-22)
-		}
-		fileSnip = "  ·  " + fileSnipIcon + fs
+	if fileSnipPath != "" && truncate {
+		fileSnipPath = truncateText(fileSnipPath, width-18)
 	}
 	// A conversation that crush deleted says so in the line under its title.
-	deleted, deletedPlain := "", ""
+	marks := []string{}
 	if r.Deleted {
-		deleted, deletedPlain = styleDimmer.Render("deleted"), "deleted"
+		marks = append(marks, "deleted")
 	}
-	metaPlain := index.FormatTime(r.UpdatedAt) + "  ·  " + fmt.Sprintf("%d msgs", r.MessageCount) + fileSnip
-	if deletedPlain != "" {
-		metaPlain += "  ·  " + deletedPlain
+	// The second line is the time, the message count, the file and the marks.
+	line2 := []seg{
+		{"  ", lipgloss.Style{}, nil},
+		{index.FormatTime(r.UpdatedAt), styleMeta, nil},
+		{"  ·  ", styleDim, nil},
+		{fmt.Sprintf("%d msgs", r.MessageCount), styleMeta, nil},
 	}
-	bodyPlain := cleanSnippet(r.BodySnippet)
-	if bodyPlain == "" {
-		bodyPlain = cleanSnippet(r.TitleSnippet)
+	if fileSnipPath != "" {
+		line2 = append(line2,
+			seg{"  ·  ", styleDim, nil},
+			seg{fileSnipIcon, styleMeta, nil},
+			seg{fileSnipPath, styleTreePath, nil})
+	}
+	for _, m := range marks {
+		line2 = append(line2, seg{"  ·  ", styleDim, nil}, seg{m, styleDimmer, nil})
+	}
+	// The third line is the excerpt, with the matched words highlighted.
+	body := snippetSegs(r.BodySnippet)
+	if len(body) == 0 {
+		body = snippetSegs(r.TitleSnippet)
 	}
 	// When the match hit only file-path columns (not title/body), there's no
 	// body excerpt to show. Use a placeholder so every search result renders
 	// the same number of lines — this lets the list use a fixed stride instead
 	// of per-item height tracking. Browse mode (all snippets empty) stays
 	// 2 lines since fileSnipPath is also empty there.
-	if bodyPlain == "" && fileSnipPath != "" {
+	if len(body) == 0 && fileSnipPath != "" {
+		placeholder := "matched in read file"
 		if r.WrittenFilesSnippet != "" {
-			bodyPlain = styleDim.Render("matched in written file")
-		} else {
-			bodyPlain = styleDim.Render("matched in read file")
+			placeholder = "matched in written file"
 		}
+		body = []seg{{placeholder, styleDim, nil}}
 	}
-
-	// Score color: red→green based on relative score.
-	sc := scoreColor(score, maxScore)
-	scoreStyleDyn := lipgloss.NewStyle().Foreground(sc).Faint(true)
-
-	// Styled segments for non-selected items.
-	titleStyled := styleTitle.Render(titleTrunc)
-	if selected {
-		titleStyled = styleTitleHi.Render(titleTrunc)
-	}
-	line1Styled := fmt.Sprintf("%s  %s%s", styleRank.Render(rank), marker, titleStyled)
-	if scoreStr != "" {
-		line1Styled += "  " + scoreStyleDyn.Render(scoreStr)
-	}
-
-	var metaB strings.Builder
-	metaB.WriteString(styleMeta.Render(index.FormatTime(r.UpdatedAt)))
-	metaB.WriteString(styleDim.Render("  · "))
-	metaB.WriteString(styleMeta.Render(fmt.Sprintf("%d msgs", r.MessageCount)))
-	if fileSnipPath != "" {
-		metaB.WriteString(styleDim.Render("  · "))
-		metaB.WriteString(styleMeta.Render(fileSnipIcon))
-		fs := fileSnipPath
+	if len(body) > 0 {
 		if truncate {
-			fs = truncateText(fs, width-18)
+			body = truncateSegs(body, width-4)
 		}
-		metaB.WriteString(styleTreePath.Render(fs))
+		body = append([]seg{{"  ", lipgloss.Style{}, nil}}, body...)
 	}
-	if deletedPlain != "" {
-		metaB.WriteString(styleDim.Render("  · "))
-		metaB.WriteString(deleted)
+	lines := []string{renderSegs(line1, selected), renderSegs(line2, selected)}
+	if len(body) > 0 {
+		lines = append(lines, renderSegs(body, selected))
 	}
-	line2Styled := "  " + metaB.String()
-
 	if selected {
-		lines := []string{
-			styleSel.Width(width).Render(rank + "  " + markerPlain + titleTrunc + padScore(scoreStr)),
-			styleSel.Width(width).Render("  " + metaPlain),
+		for n := range lines {
+			lines[n] += padSel(lines[n], width)
 		}
-		if bodyPlain != "" {
-			bp := bodyPlain
-			if truncate {
-				bp = truncateText(bodyPlain, width-4)
-			}
-			lines = append(lines, styleSel.Width(width).Render("  "+bp))
-		}
-		return lines
-	}
-
-	lines := []string{line1Styled, line2Styled}
-	if bodyPlain != "" {
-		bp := bodyPlain
-		if truncate {
-			bp = truncateText(bodyPlain, width-4)
-		}
-		lines = append(lines, "  "+styleDim.Render(bp))
 	}
 	return lines
 }
 
-// padScore renders the score string with a leading separator for the selected
-// bar (plain, no color), or empty when there is no score.
-func padScore(scoreStr string) string {
-	if scoreStr == "" {
-		return ""
-	}
-	return "  " + scoreStr
+// seg is one piece of a line of a result: its text, its style on an unselected
+// row and its style on a selected row. A nil sel is the selection style, so
+// the piece takes the color of the bar.
+type seg struct {
+	text  string
+	style lipgloss.Style
+	sel   *lipgloss.Style
 }
 
-// cleanSnippet replaces the «» snippet markers with styled highlight spans and
-// collapses newlines to spaces. Contiguous highlighted runs are rendered in a
-// single styleMatch.Render call instead of one per rune, so a snippet with many
-// matches emits one escape sequence per run rather than per rune.
-func cleanSnippet(s string) string {
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return s
-	}
+// renderSegs draws the pieces of a line for a selected or an unselected row.
+func renderSegs(segs []seg, selected bool) string {
 	var b strings.Builder
-	var hi strings.Builder
+	for _, s := range segs {
+		switch {
+		case !selected:
+			b.WriteString(s.style.Render(s.text))
+		case s.sel != nil:
+			b.WriteString(s.sel.Render(s.text))
+		default:
+			b.WriteString(styleSel.Render(s.text))
+		}
+	}
+	return b.String()
+}
+
+// lineWidth is the width the pieces take on screen.
+func lineWidth(segs []seg) int {
+	w := 0
+	for _, s := range segs {
+		w += lipgloss.Width(s.text)
+	}
+	return w
+}
+
+// padSel returns the spaces that fill a selected line up to width.
+func padSel(line string, width int) string {
+	fill := width - lipgloss.Width(line)
+	if fill <= 0 {
+		return ""
+	}
+	return styleSel.Render(strings.Repeat(" ", fill))
+}
+
+// truncateSegs shortens the pieces to the width w, ending with an ellipsis
+// when something was cut.
+func truncateSegs(segs []seg, w int) []seg {
+	if lineWidth(segs) <= w {
+		return segs
+	}
+	var out []seg
+	used := 0
+	for _, s := range segs {
+		left := w - 1 - used
+		if left <= 0 {
+			out = append(out, seg{"…", lipgloss.Style{}, nil})
+			break
+		}
+		t := truncateText(s.text, left)
+		out = append(out, seg{t, s.style, s.sel})
+		if t != s.text {
+			// truncateText already ends the cut piece with an ellipsis.
+			break
+		}
+		used += lipgloss.Width(t)
+	}
+	return out
+}
+
+// kindTag makes the tag that names what started a session, before its title.
+// The text carries one space of padding on each side, so the background of
+// the style covers it. ok is false for a conversation the user started.
+func kindTag(kind string) (tag seg, ok bool) {
+	label := ""
+	style := styleTagSubagent
+	switch kind {
+	case index.KindSubagent:
+		label = "subagent"
+	case index.KindAgenticFetch:
+		label, style = "agentic fetch", styleTagFetch
+	}
+	if label == "" {
+		return seg{}, false
+	}
+	// The tag keeps its own colors on a selected row.
+	return seg{" " + label + " ", style, &style}, true
+}
+
+// selMatch is the style of a matched word on a selected row: its own color on
+// the color of the selection bar.
+var selMatch = styleSel.Foreground(colYellow).Bold(true)
+
+// snippetSegs splits a snippet from the index into its pieces. The text
+// between the « » markers is a match, which keeps its color on a selected
+// row too. Newlines become spaces and the text is trimmed.
+func snippetSegs(s string) []seg {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	if s == "" {
+		return nil
+	}
+	var out []seg
+	var b strings.Builder
 	in := false
+	flush := func() {
+		if b.Len() == 0 {
+			return
+		}
+		if in {
+			style := styleMatch
+			out = append(out, seg{b.String(), style, &selMatch})
+		} else {
+			out = append(out, seg{b.String(), lipgloss.Style{}, nil})
+		}
+		b.Reset()
+	}
 	for _, r := range s {
 		switch r {
 		case '«':
+			flush()
 			in = true
-			hi.Reset()
 		case '»':
-			if in && hi.Len() > 0 {
-				b.WriteString(styleMatch.Render(hi.String()))
-			}
+			flush()
 			in = false
-			hi.Reset()
 		default:
-			if in {
-				hi.WriteRune(r)
-			} else {
-				b.WriteRune(r)
-			}
+			b.WriteRune(r)
 		}
 	}
-	// Unterminated highlight run: flush what accumulated.
-	if hi.Len() > 0 {
-		b.WriteString(styleMatch.Render(hi.String()))
-	}
-	return b.String()
+	// An unterminated highlight run is a match up to the end.
+	flush()
+	return out
+}
+
+// cleanSnippet replaces the « » snippet markers of a snippet with styled
+// highlight spans and collapses newlines to spaces.
+func cleanSnippet(s string) string {
+	return renderSegs(snippetSegs(s), false)
 }
 
 // truncateText shortens s with an ellipsis if its visible width exceeds w.
@@ -1662,6 +1753,9 @@ func (m Model) headerView() string {
 		}
 		status += styleDim.Render("  ·  semantic: ") + styleCounter.Render(sem)
 	}
+	if name := kindFilterNames[m.kindFilter]; name != "" {
+		status += styleDim.Render("  ·  ") + styleCounter.Render(name)
+	}
 	return block + "\n" + count + "\n" + status
 }
 
@@ -1681,6 +1775,7 @@ func (m Model) footer() string {
 			keyHint("q", "close conversation"),
 			keyHint("ctrl+y", "copy id"),
 			keyHint("ctrl+o", "open in crush"),
+			keyHint("ctrl+s", "filter subagents"),
 			keyHint("tab", "search box"),
 		}
 	case m.input.Focused():
@@ -1694,7 +1789,7 @@ func (m Model) footer() string {
 		if m.detailOpen {
 			parts = append(parts, keyHint("tab", "conversation"))
 		}
-		parts = append(parts, keyHint("ctrl+c", "quit"))
+		parts = append(parts, keyHint("ctrl+s", "filter subagents"), keyHint("ctrl+c", "quit"))
 	default:
 		parts = []string{
 			keyHint("/", "search"),
@@ -1703,6 +1798,7 @@ func (m Model) footer() string {
 			keyHint("enter", "open"),
 			keyHint("y", "copy id"),
 			keyHint("ctrl+o", "open in crush"),
+			keyHint("ctrl+s", "filter subagents"),
 		}
 		if m.detailOpen {
 			parts = append(parts,

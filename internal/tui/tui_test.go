@@ -3,10 +3,14 @@ package tui
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"afterglow/internal/index"
 )
@@ -139,5 +143,100 @@ func TestResizeKeepsSelectionOnScreen(t *testing.T) {
 	}
 	if !m.selectionOnScreen() {
 		t.Fatalf("result %d is off screen after the resize: offset %d", m.selected, m.resultsVP.YOffset)
+	}
+}
+
+func TestRenderResultSameTextSelectedOrNot(t *testing.T) {
+	// A row is described once and drawn for both looks, so the selected row
+	// shows the same text as the unselected one and fills the width.
+	full := index.Result{
+		Title:               "Hono RPC client type inference with zod-openapi and more words than fit",
+		Kind:                index.KindAgenticFetch,
+		BodySnippet:         "we discussed «Hono» and «zod» at length",
+		WrittenFilesSnippet: "/Users/x/repo/frontend/src/routes/a/very/long/path/to/a/file.ts",
+		Deleted:             true,
+		FusedScore:          0.5,
+	}
+	for _, truncate := range []bool{false, true} {
+		plain := renderResult(0, full, false, 60, nil, 1, truncate)
+		sel := renderResult(0, full, true, 60, nil, 1, truncate)
+		if len(plain) != len(sel) {
+			t.Fatalf("truncate %v: the row has %d lines unselected and %d selected", truncate, len(plain), len(sel))
+		}
+		for n := range plain {
+			want, got := ansi.Strip(plain[n]), ansi.Strip(sel[n])
+			if strings.TrimRight(want, " ") != strings.TrimRight(got, " ") {
+				t.Errorf("truncate %v, line %d: the text differs\n unselected %q\n selected   %q", truncate, n, want, got)
+			}
+			if w := lipgloss.Width(sel[n]); truncate && n == 0 && w != 60 {
+				t.Errorf("the selected title line is %d wide, want 60", w)
+			}
+		}
+	}
+}
+
+func TestCtrlSCyclesKindFilter(t *testing.T) {
+	idx, err := index.Open(filepath.Join(t.TempDir(), "test.afterglow.idx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { idx.Close() })
+	m := newBrowseModel(t, 3, 20)
+	m.idx = idx
+	m.sessionIndexValid = true
+	ctrlS := tea.KeyMsg{Type: tea.KeyCtrlS}
+
+	// Three presses go through the three states and back to the first.
+	for step, want := range []string{"", "subagents: hidden", "subagents: only", ""} {
+		if got := m.headerView(); !strings.Contains(got, want) || (want == "" && strings.Contains(got, "subagents:")) {
+			t.Fatalf("step %d: the status line is %q, want it to say %q", step, got, want)
+		}
+		m = press(m, ctrlS)
+	}
+	// The key also works while the search box is focused. The filter is on
+	// "hidden" after the loop, so this press moves it to "only".
+	m.input.Focus()
+	m = press(m, ctrlS)
+	if !strings.Contains(m.headerView(), "subagents: only") {
+		t.Errorf("ctrl+s in the search box did not move the filter: %q", m.headerView())
+	}
+	for _, hint := range []string{m.footer()} {
+		if !strings.Contains(hint, "ctrl+s") {
+			t.Errorf("the footer does not name ctrl+s: %q", hint)
+		}
+	}
+}
+
+func TestRenderResultNamesKind(t *testing.T) {
+	// The tag comes before the title on the first line, whether the row is
+	// selected or not.
+	for _, selected := range []bool{false, true} {
+		lines := renderResult(0, index.Result{Title: "child", Kind: index.KindSubagent}, selected, 120, nil, 0, false)
+		if len(lines) < 2 || !strings.Contains(lines[0], " subagent ") {
+			t.Errorf("selected %v: a subagent session shows %q, want its tag before the title", selected, lines)
+		}
+		if !strings.Contains(lines[0], "child") {
+			t.Errorf("selected %v: the title is missing from %q", selected, lines)
+		}
+		lines = renderResult(0, index.Result{Title: "child", Kind: index.KindAgenticFetch}, selected, 120, nil, 0, false)
+		if len(lines) < 2 || !strings.Contains(lines[0], " agentic fetch ") {
+			t.Errorf("selected %v: an agentic fetch shows %q, want its tag before the title", selected, lines)
+		}
+	}
+	// No tag for a conversation the user started, and none in the line under the
+	// title, where the tag was before.
+	for _, selected := range []bool{false, true} {
+		lines := renderResult(0, index.Result{Title: "top"}, selected, 120, nil, 0, false)
+		for _, l := range lines {
+			if strings.Contains(l, "subagent") || strings.Contains(l, "agentic fetch") {
+				t.Errorf("selected %v: a conversation the user started shows %q, want no kind", selected, lines)
+			}
+		}
+	}
+	// Every result renders the same number of lines, selected or not.
+	one := len(renderResult(0, index.Result{Title: "child", Kind: index.KindSubagent}, false, 120, nil, 0, false))
+	two := len(renderResult(0, index.Result{Title: "top"}, true, 120, nil, 0, false))
+	if one != two {
+		t.Errorf("a subagent result has %d lines and a selected plain one %d, want the same count", one, two)
 	}
 }

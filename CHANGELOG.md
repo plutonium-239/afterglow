@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Added
+
+- Sessions that a subagent tool started, and those that `agentic_fetch` started, have a corresponding tag before their title in the list. `Ctrl-S` filters them, in the list and in searches.
 ### Changed
 
 - `--version` and `--help` print the banner above the text.

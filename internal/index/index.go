@@ -59,6 +59,53 @@ var migrations embed.FS
 // fixed in the schema, so NewEmbedder rejects a dense model with another width.
 const embeddingDim = 256
 
+// The kinds stored in sessions.kind. A session has a kind when another
+// session's tool call started it.
+const (
+	KindSubagent     = "subagent"
+	KindAgenticFetch = "agentic_fetch"
+)
+
+// KindFilter selects the sessions the list and the searches return by their
+// kind. The numbering list (ListSessions with oldest) always has every session.
+type KindFilter int
+
+const (
+	KindAll KindFilter = iota
+	KindTopLevel
+	KindSubagents
+)
+
+// condition is the SQL that keeps out the kinds the filter leaves out of a
+// query over sessions with the given alias, such as "s". It starts with
+// " AND " or is empty, so it can follow any number of other conditions.
+func (f KindFilter) condition(alias string) string {
+	if t := f.test(alias); t != "" {
+		return " AND " + t
+	}
+	return ""
+}
+
+// test is the SQL condition on the kind column of the sessions table with the
+// given alias, or "" when every kind passes.
+func (f KindFilter) test(alias string) string {
+	col := "kind"
+	if alias != "" {
+		col = alias + "." + col
+	}
+	switch f {
+	case KindTopLevel:
+		return col + " = ''"
+	case KindSubagents:
+		return col + " <> ''"
+	}
+	return ""
+}
+
+// SetKindFilter decides which kinds take part in the list, the searches and
+// the conversation count. Call it while no query is running.
+func (i *Index) SetKindFilter(f KindFilter) { i.kindFilter = f }
+
 // Index owns the sidecar index database.
 type Index struct {
 	conn     *sql.DB
@@ -66,6 +113,9 @@ type Index struct {
 	// showDeleted keeps sessions that crush deleted in the list and the
 	// searches. See SetShowDeleted.
 	showDeleted bool
+	// kindFilter leaves kinds out of the list and the searches. See
+	// SetKindFilter.
+	kindFilter KindFilter
 }
 
 // Open opens (creating if absent) the index database at path.
@@ -213,9 +263,16 @@ func (i *Index) SetShowDeleted(show bool) { i.showDeleted = show }
 
 // Stats reports how many sessions the list can show.
 func (i *Index) Stats() (int64, error) {
-	q := `SELECT count(*) FROM sessions`
+	var where []string
 	if !i.showDeleted {
-		q += ` WHERE deleted = 0`
+		where = append(where, "deleted = 0")
+	}
+	if t := i.kindFilter.test(""); t != "" {
+		where = append(where, t)
+	}
+	q := `SELECT count(*) FROM sessions`
+	if len(where) > 0 {
+		q += ` WHERE ` + strings.Join(where, " AND ")
 	}
 	var n int64
 	err := i.conn.QueryRow(q).Scan(&n)
@@ -235,6 +292,7 @@ type collectedSession struct {
 	terms        [][]models.SparseTerm
 	writtenFiles string
 	readFiles    string
+	kind         string // "", KindSubagent or KindAgenticFetch
 	err          error
 }
 
@@ -251,6 +309,9 @@ type collectedSession struct {
 func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 	since, err := i.LastIndexedAt()
 	if err != nil {
+		return 0, err
+	}
+	if err := i.fillKinds(src); err != nil {
 		return 0, err
 	}
 	// An index built without models has no chunks. Index it again in full so
@@ -318,7 +379,10 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 				}
 				s := sessions[j]
 				c := collectedSession{at: j, session: s}
-				c.texts, c.writtenFiles, c.readFiles, c.err = i.collectSession(src, s.ID)
+				c.kind, c.err = i.sessionKind(src, s)
+				if c.err == nil {
+					c.texts, c.writtenFiles, c.readFiles, c.err = i.collectSession(src, s.ID)
+				}
 				c.body = strings.Join(c.texts, "\n")
 				// Tokenizing is the slow part of embedding, so it runs here in the
 				// worker pool rather than in the serial inserter.
@@ -357,14 +421,14 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 	}
 
 	updSession, err := tx.Prepare(`INSERT INTO sessions
-		(id,title,parent_session_id,message_count,prompt_tokens,completion_tokens,cost,created_at,updated_at,deleted)
-		VALUES (?,?,?,?,?,?,?,?,?,0)
+		(id,title,parent_session_id,message_count,prompt_tokens,completion_tokens,cost,created_at,updated_at,deleted,kind)
+		VALUES (?,?,?,?,?,?,?,?,?,0,?)
 		ON CONFLICT(id) DO UPDATE SET
 			title=excluded.title, parent_session_id=excluded.parent_session_id,
 			message_count=excluded.message_count, prompt_tokens=excluded.prompt_tokens,
 			completion_tokens=excluded.completion_tokens, cost=excluded.cost,
 			created_at=excluded.created_at, updated_at=excluded.updated_at,
-			deleted=0`)
+			deleted=0, kind=excluded.kind`)
 	if err != nil {
 		return 0, fmt.Errorf("prepare session upsert: %w", err)
 	}
@@ -440,7 +504,7 @@ func (i *Index) Build(ctx context.Context, src *crushdb.DB) (int, error) {
 			newMax = s.UpdatedAt
 		}
 		if _, err := updSession.Exec(s.ID, s.Title, s.ParentSessionID, s.MessageCount,
-			s.PromptTokens, s.CompletionTokens, s.Cost, s.CreatedAt, s.UpdatedAt); err != nil {
+			s.PromptTokens, s.CompletionTokens, s.Cost, s.CreatedAt, s.UpdatedAt, r.kind); err != nil {
 			return fail(fmt.Errorf("upsert session %s: %w", s.ID, err))
 		}
 		if _, err := delFTS.Exec(s.ID); err != nil {
@@ -572,6 +636,66 @@ func insertSessionChunks(insChunks, insVectors, insTerms *sql.Stmt, sessionID st
 		}
 	}
 	return nil
+}
+
+// fillKinds gives their kind to the sessions that were stored before kinds
+// existed: those with a parent and no kind. Only the column is written, so the
+// text, chunks, vectors and terms of the session stay as they are. The lookup
+// reads the parent, so it also works for a child that crush deleted since.
+func (i *Index) fillKinds(src *crushdb.DB) error {
+	rows, err := i.conn.Query(`SELECT id, parent_session_id FROM sessions WHERE kind = '' AND parent_session_id <> ''`)
+	if err != nil {
+		return fmt.Errorf("find sessions without a kind: %w", err)
+	}
+	var pending []crushdb.Session
+	for rows.Next() {
+		var s crushdb.Session
+		if err := rows.Scan(&s.ID, &s.ParentSessionID); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan session without a kind: %w", err)
+		}
+		pending = append(pending, s)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, s := range pending {
+		kind, err := i.sessionKind(src, s)
+		if err != nil {
+			return err
+		}
+		if _, err := i.conn.Exec(`UPDATE sessions SET kind = ? WHERE id = ?`, kind, s.ID); err != nil {
+			return fmt.Errorf("set kind of %s: %w", s.ID, err)
+		}
+	}
+	return nil
+}
+
+// sessionKind says what started a session. A session that the user started has
+// no kind. One that a tool call in another session started is a subagent, and
+// an agentic fetch when that tool call was agentic_fetch. crush builds the id
+// of such a session from a message id, "$$" and the id of the tool call, so
+// the tool call is found in the parent session by that id. The title cannot
+// tell the two apart: crush gives a fetch session a title of its own and
+// renames it later.
+func (i *Index) sessionKind(src *crushdb.DB, s crushdb.Session) (string, error) {
+	if s.ParentSessionID == "" {
+		return "", nil
+	}
+	_, callID, found := strings.Cut(s.ID, "$$")
+	if !found {
+		return KindSubagent, nil
+	}
+	name, err := src.ToolCallName(s.ParentSessionID, callID)
+	if err != nil {
+		return "", fmt.Errorf("tool call of %s: %w", s.ID, err)
+	}
+	if name == KindAgenticFetch {
+		return KindAgenticFetch, nil
+	}
+	return KindSubagent, nil
 }
 
 // collectSession assembles the FTS document for a session: the searchable
