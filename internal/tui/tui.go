@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -67,6 +68,7 @@ var (
 	colRed     = lipgloss.Color("#ff7a7a")
 	colOrange  = lipgloss.Color("#ffb86b")
 	colPurple  = lipgloss.Color("#b78bff")
+	colOnScore = lipgloss.Color("#1c1826")
 	paneBorder = lipgloss.Color("#3a3650")
 
 	styleAppTitle = lipgloss.NewStyle().Foreground(colAccent).Bold(true)
@@ -1089,12 +1091,15 @@ func (m *Model) rebuildResultsView() {
 		// file-match fallback), so a fixed stride suffices and we avoid the
 		// per-item height tracking that the variable-height layout needed.
 		if i == 0 {
-			m.itemStride = len(lines) + 1 // +1 for the blank separator
+			m.itemStride = len(lines) + 1 // +1 for the line after the result
 		}
 		for _, l := range lines {
 			b.WriteString(l)
 			b.WriteString("\n")
 		}
+		// The line after a result carries its strip, so the strip is one
+		// unbroken thread from the first result to the last.
+		b.WriteString(stripLine(r, m.maxScore, i+1))
 		b.WriteString("\n")
 	}
 	m.resultsVP.SetContent(b.String())
@@ -1256,36 +1261,81 @@ func scoreColor(score, max float64) lipgloss.Color {
 	return scoreColors[int(t*255)]
 }
 
+// resultScore is the score a result is ordered and colored by: the fused rank
+// score when there is one, else the keyword score.
+func resultScore(r index.Result) float64 {
+	if r.FusedScore > 0 {
+		return r.FusedScore
+	}
+	return r.Score
+}
+
+// stripStyle is the style of the strip of a result: the score color as its
+// background in search mode, nothing in browse mode.
+func stripStyle(r index.Result, maxScore float64) lipgloss.Style {
+	if maxScore <= 0 {
+		return lipgloss.Style{}
+	}
+	return lipgloss.NewStyle().Background(scoreColor(resultScore(r), maxScore))
+}
+
+// stripWidth is the width of the strip of the result at rank n: as many cells
+// as the rank has digits, and one for rank 0 or less.
+func stripWidth(n int) int {
+	w := 1
+	for n >= 10 {
+		w++
+		n /= 10
+	}
+	return w
+}
+
+// stripLine is the line after the result at rank n: the strip of that result,
+// as wide as its rank, so the strip runs through the whole list without a gap.
+// In browse mode the line is blank.
+func stripLine(r index.Result, maxScore float64, n int) string {
+	if maxScore <= 0 {
+		return ""
+	}
+	return stripStyle(r, maxScore).Render(strings.Repeat(" ", stripWidth(n)))
+}
+
+// rankLabelled says whether the rank of a result in its result set is written
+// on the strip: the first three and then every fifth. A number a few rows
+// apart is enough to find a place in a long list.
+func rankLabelled(rank int) bool {
+	return rank <= 3 || rank%5 == 0
+}
+
 func renderResult(i int, r index.Result, selected bool, width int, sessionIdx map[string]int, maxScore float64, truncate bool) []string {
 	title := r.Title
 	if title == "" {
 		title = "(untitled)"
 	}
 
-	// Use the conversation's stable index (its position in the full list),
-	// falling back to the display order if not found.
-	rankNum := i + 1
+	// The conversation's number comes from the list of all conversations, so it
+	// does not change between searches. Without that list the place in the
+	// result set is used.
+	convNum := i + 1
 	if sessionIdx != nil {
 		if n, ok := sessionIdx[r.SessionID]; ok {
-			rankNum = n
+			convNum = n
 		}
 	}
-	rank := fmt.Sprintf("%2d", rankNum)
+	number := fmt.Sprintf("%2d", convNum)
 
-	// Score is shown as a relative percentage of the strongest hit in this
-	// result set. Absolute bm25 values are tiny and tokenizer-dependent, so a
-	// raw number reads as "0.00"; the relative share is intuitive and stable
-	// regardless of tokenizer. We only show it in search mode (maxScore > 0);
-	// in browse mode (the list without a query) every score is 0 and we omit it.
-	// A blended result set shows the fused rank score in the same way.
-	score := r.Score
+	// The end of the title line shows the score the list is sorted by. We
+	// only show it in search mode (maxScore > 0); in browse mode (the list
+	// without a query) every score is 0 and we omit it. A blended result set
+	// shows the fused rank score, which lies between 1/61 and 3/61, so it
+	// needs three decimals to tell two results apart.
+	score, digits := resultScore(r), 2
 	if r.FusedScore > 0 {
-		score = r.FusedScore
+		digits = 3
 	}
 	var scoreStr string
 	if maxScore > 0 && score > 0 {
-		pct := score / maxScore * 100
-		scoreStr = fmt.Sprintf("%d%%", int(pct+0.5))
+		scoreStr = fmt.Sprintf("(%.*f)", digits, score)
 	}
 	// Only the semantic legs found this conversation when it has a fused
 	// score but no keyword score. Its title is marked so that it can be told
@@ -1297,10 +1347,32 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 	// Score color: red→green based on relative score.
 	scoreStyleDyn := lipgloss.NewStyle().Foreground(scoreColor(score, maxScore)).Faint(true)
 
+	// The strip stands on the left of every line of a result, and is as wide
+	// as the rank of the result has digits (see stripWidth): one cell for
+	// ranks 1 to 9, two for 10 to 99, so that the rank fits inside it and
+	// results with ranks of the same length start at the same place. In
+	// search mode it has the score color, in browse mode it is one blank
+	// cell. The strip keeps its own colors on a selected row, like the kind
+	// tag. The rank is written inside the strip on the first line only, and
+	// only for some ranks (see rankLabelled).
+	stripW := 1
+	if maxScore > 0 {
+		stripW = stripWidth(i + 1)
+	}
+	stripSt := stripStyle(r, maxScore)
+	strip := seg{strings.Repeat(" ", stripW), stripSt, &stripSt}
+	stripFirst := strip
+	if rank := i + 1; maxScore > 0 && rankLabelled(rank) {
+		rankSt := stripSt.Foreground(colOnScore).Bold(true)
+		stripFirst = seg{fmt.Sprintf("%-*s", stripW, strconv.Itoa(rank)), rankSt, &rankSt}
+	}
 	// The lines of a result are described once, as pieces of text with a style,
 	// and renderSegs draws them for a selected or an unselected row. The first
-	// line is the rank, the kind tag, the marker and the title.
-	line1 := []seg{{rank, styleRank, nil}, {"  ", lipgloss.Style{}, nil}}
+	// line is the strip, the number, the kind tag, the marker and the title.
+	line1 := append([]seg{stripFirst},
+		seg{" ", lipgloss.Style{}, nil},
+		seg{number, styleRank, nil},
+		seg{"  ", lipgloss.Style{}, nil})
 	if tag, ok := kindTag(r.Kind); ok {
 		line1 = append(line1, tag, seg{" ", lipgloss.Style{}, nil})
 	}
@@ -1331,8 +1403,10 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 	if r.Deleted {
 		marks = append(marks, "deleted")
 	}
-	// The second line is the time, the message count, the file and the marks.
+	// The second line is the strip, the time, the message count, the file and
+	// the marks.
 	line2 := []seg{
+		strip,
 		{"  ", lipgloss.Style{}, nil},
 		{index.FormatTime(r.UpdatedAt), styleMeta, nil},
 		{"  ·  ", styleDim, nil},
@@ -1368,7 +1442,7 @@ func renderResult(i int, r index.Result, selected bool, width int, sessionIdx ma
 		if truncate {
 			body = truncateSegs(body, width-4)
 		}
-		body = append([]seg{{"  ", lipgloss.Style{}, nil}}, body...)
+		body = append([]seg{strip, {"  ", lipgloss.Style{}, nil}}, body...)
 	}
 	lines := []string{renderSegs(line1, selected), renderSegs(line2, selected)}
 	if len(body) > 0 {

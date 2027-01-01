@@ -15,10 +15,9 @@
 // whole-word tokenizer like unicode61 would miss). The porter stemmer is layered
 // on top for light stemming of the trigram stream.
 //
-// Trigram bm25 scores have tiny absolute values (common trigrams have near-zero
-// IDF), so raw scores read as 0.00; the TUI therefore displays each result's
-// score as a percentage of the strongest hit in the result set, not the raw
-// bm25 number.
+// Trigram bm25 scores vary with the tokenizer, so the TUI colours each result
+// by its score as a share of the strongest hit in the result set; the number
+// it shows is the score itself.
 //
 // When an embedder is set, Build also cuts each session's text into chunks
 // (chunk.go) and stores each chunk's dense vector in a vec0 table and its

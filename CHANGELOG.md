@@ -10,9 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Sessions that a subagent tool started, and those that `agentic_fetch` started, have a corresponding tag before their title in the list. `Ctrl-S` filters them, in the list and in searches.
+- Added a continuous strip running all along the results, coloured with their score. Ranks are indicated for 1, 2, 3 and every multiple of 5. 
 ### Changed
 
 - `--version` and `--help` print the banner above the text.
+- Changed the score display from %age of the best score to the absolute value itself.
 
 ### Removed
 ### Fixed

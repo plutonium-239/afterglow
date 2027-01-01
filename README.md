@@ -64,7 +64,9 @@ The two models are downloaded once from Hugging Face (about 18MB in total, pinne
 - The status line says which state is on (`subagents: hidden` or `subagents: only`), and searches follow the same filter.
 - A `~` before the title marks a conversation that no keyword matched: only its meaning was close to the query. Its excerpt is the piece of the conversation that matched best.
 - A `subagent` or `agentic fetch` tag before the title marks a session that a subagent tool started, not you.
-- The percentage next to each result is its rank score as a share of the top result, 100% for the best one.
+- A strip runs down the left of the results without a gap, coloured with the score of each result, red for the weakest and green for the strongest. Each result's strip is as wide as its rank: one character for ranks 1 to 9, two for 10 to 99, three from 100. The rank is written inside the strip on the first line of a result, for ranks 1, 2, 3 and then every fifth (5, 10, 15 and so on); the other results leave it blank. Without a query the strip is blank.
+- The score itself is at the end of each result's title line, for example `(4.49)`. It is the score the list is sorted by: two decimals for a keyword score and three for a score where keywords and meaning are combined.
+- The `#N` at the start of the line is the conversation's number in the list of all conversations, which does not change between searches.
 - The excerpt under each result shows the words you searched for, taken from the part of the conversation where they sit closest together. afterglow builds it itself, so a very long conversation no longer slows a search down. (it turned out sqlite fts5 was very slow on this task)
 
 ## Keys
@@ -146,9 +148,9 @@ One FTS5 row per session, with weighted columns so `bm25` ranking prefers writte
 
 Large/noisy payloads (tool results, shell output, base64 attachment bodies) are deliberately **not** indexed.
 
-The FTS5 table uses the `porter trigram` tokenizer: trigram matching gives robust substring search for code identifiers and file paths (so "user form" still matches `userForm` or `add_user_form` inside indexed code, which a whole-word tokenizer would miss), and the porter stemmer is layered on top for light stemming. Because trigram bm25 scores have tiny absolute values (common trigrams have near-zero IDF), result scores are shown as a percentage of the strongest hit in the result set, not the raw bm25 number.
+The FTS5 table uses the `porter trigram` tokenizer: trigram matching gives robust substring search for code identifiers and file paths (so "user form" still matches `userForm` or `add_user_form` inside indexed code, which a whole-word tokenizer would miss), and the porter stemmer is layered on top for light stemming. Because trigram bm25 scores vary with the tokenizer, each result is coloured by its score as a share of the strongest hit in the result set, and the number shown is the score itself.
 
-Search turns a free-text query into an FTS5 MATCH expression by quoting each whitespace-separated token as a phrase and AND-ing them, so every token must appear (after stemming) in at least one indexed column. Result scores are shown as a percentage of the strongest hit in the result set.
+Search turns a free-text query into an FTS5 MATCH expression by quoting each whitespace-separated token as a phrase and AND-ing them, so every token must appear (after stemming) in at least one indexed column. Result scores are shown as they are, and each result is coloured by its score as a share of the strongest hit in the result set.
 
 Besides the keyword index, the index file stores the conversation pieces (`chunks`) with a dense vector for each (`chunk_vectors`, a vec0 table) and their sparse terms (`chunk_terms`). For the sample database (60 conversations) this makes the file about 64MB.
 
